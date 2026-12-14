@@ -130,9 +130,10 @@ endif()
 
 if(WAGGLE_BUILD_PYTHON)
   if(NOT COMMAND apiary_add_bindings)
-    # The codegen tool, not just the annotations, which an install may have alone; 1.4 is the first
-    # release that finds the binding library for its consumers.
-    find_package(Apiary 1.4...<2 CONFIG REQUIRED COMPONENTS tool)
+    # The codegen tool, not just the annotations, which an install may have alone. 2.0 changed what
+    # the generated module looks like from Python (enums are enum.Enum under either library) and made
+    # nanobind the default binding library.
+    find_package(Apiary 2.0...<3 CONFIG REQUIRED COMPONENTS tool)
   endif()
   # pybind11 or nanobind, whichever APIARY_BACKEND names, and with APIARY_STABLE_ABI one stable-ABI
   # waggle._core for every Python from 3.12 on. A project that builds Waggle inside its own has

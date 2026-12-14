@@ -35,9 +35,9 @@ The options:
 
 ``WAGGLE_BUILD_PYTHON``
     Build ``waggle._core``, the compiled module the Python profiling API records through.
-    It needs `apiary <https://github.com/Einsums/Apiary>`_ 1.4 or newer, which generates the module from a header, and pybind11 or nanobind.
+    It needs `apiary <https://github.com/Einsums/Apiary>`_ 2.0 or newer, which generates the module from a header, and nanobind or pybind11.
     apiary's conda-forge package brings the clang builtin headers it parses with.
-    The binding library is apiary's choice, ``APIARY_BACKEND``: ``pybind11`` (the default) or ``nanobind`` (3.0 or newer).
+    The binding library is apiary's choice, ``APIARY_BACKEND``: ``nanobind`` (the default) or ``pybind11``, 3.0 or newer either way.
     With nanobind, ``APIARY_STABLE_ABI=ON`` builds one stable-ABI (abi3) module that loads on every Python from 3.12 on.
     A project that builds Waggle inside its own has made that choice already, and Waggle follows it.
 

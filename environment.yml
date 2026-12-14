@@ -8,15 +8,16 @@ dependencies:
   - fmt>=12,<13
   - catch2>=3
   - python>=3.10
-  - pybind11
-  # the other binding library for waggle._core (APIARY_BACKEND=nanobind)
+  # the binding library apiary builds waggle._core with by default
   - nanobind >=3
+  # the other binding library for waggle._core (APIARY_BACKEND=pybind11)
+  - pybind11 >=3
   # LLVM's OpenMP runtime, which has OMPT, for the OpenMP source's test
   - llvm-openmp
   # a real BLAS, for the roofline source's test of a matrix multiply near the machine's peak
   - openblas
   # apiary generates waggle._core from python/src/Core.hpp
-  - apiary >=1.4,<2
+  - apiary >=2,<3
   - pytest
   - pip
   - textual
