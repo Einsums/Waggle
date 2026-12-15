@@ -122,9 +122,13 @@ The viewer and the report say why a source that was asked for records nothing.
 | --- | --- |
 | `counters` | each zone's hardware counters: cycles, instructions, cache and branch misses through Linux perf; cycles and instructions, and the efficiency cores' share, through XNU on macOS |
 | `energy` | each zone's energy, and the efficiency cores' share of it, sampled from macOS's per-thread estimate at no cost to the zone |
+| `numa` | which NUMA node each large block's pages are on, against the nodes the threads that use it run on (Linux) |
 | `openmp` | each parallel region, each thread's share of it, and the barrier waits inside, through OMPT |
+| `roofline` | each zone's floating-point operations and an estimate of the bytes it moved to and from DRAM, from hardware counters (Linux) |
+| `sampling` | where each zone's CPU time goes, by instruction address: about a thousand samples a second per thread, each credited to the zone open on its thread (Linux) |
 | `signposts` | every zone also as an `os_signpost` interval, so Instruments shows it beside its own CPU, GPU and memory tracks (macOS) |
 
+`docs/guides/sources.rst` describes each in full, with what it costs and what each platform allows.
 `counters` costs a system call as each zone opens and as it closes, a few hundred nanoseconds against a few for a zone without counters, so time coarse zones with it.
 A thread counts if the source was asked for when it first recorded.
 On Linux, `kernel.perf_event_paranoid` must be 2 or less, and a virtual machine often has no hardware counters; on macOS the reading needs no root, but only cycles and instructions are open to it.
