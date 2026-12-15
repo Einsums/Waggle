@@ -20,6 +20,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include "Detail/JsonEscape.hpp"
 #include "Diagnostics.hpp"
@@ -614,25 +616,20 @@ void Profiler::print(bool detailed, std::ostream &os) {
         auto const &thread_id = tkv.first;
         auto const &ts        = tkv.second;
 
-        // Every zone's exclusive time on the thread, nested ones included.
+        // The sum of every zone's exclusive time on the thread, nested ones included.
         double const thread_total_ms = ns_to_ms(inclusive_time(ts.root));
 
         // header
         std::string       tname        = _consumer->thread_name(thread_id);
         std::string const thread_label = tname.empty() ? fmt::format("{}", thread_id) : fmt::format("{} ({})", tname, thread_id);
         os << '\n';
-        styled_line(os, fmt::emphasis::bold | fg(fmt::color::white), "Thread: {}  (total exclusive: {:-7.3f} ms)", thread_label,
-                    thread_total_ms);
-        line(os, "{:-^157}", "");
-
-        if (!detailed) {
-            line(os, " {:>10}  {:^10}  {:^13}  {:<60}  {:<30}  {:<}", "total(ms)", "count", "mean(ms)", "name", "file:line", "function");
-            line(os, "{:-^157}", "");
-        } else {
-            line(os, " {:>10}  {:<60}  {:<30}  {:<20}  {:>8} {:>8} {:>8}", "total(ms)", "name", "file:line", "function", "min", "max",
-                 "avg");
-            line(os, "{:-^120}", "");
-        }
+        styled_line(os, fmt::emphasis::bold | fg(fmt::color::white), "Thread: {}  (total: {:-7.3f} ms)", thread_label, thread_total_ms);
+        line(os, "{:-^169}", "");
+        // excl is a zone's own time, its nested zones' left out; incl puts them back. A detailed
+        // report adds a line under each zone with its exclusive min, max and average.
+        line(os, " {:>10}  {:>10}  {:^10}  {:^13}  {:<60}  {:<30}  {:<}", "excl(ms)", "incl(ms)", "count", "mean(ms)", "name", "file:line",
+             "function");
+        line(os, "{:-^169}", "");
 
         std::vector<AggNode const *> nodes;
         for (auto const &c : ts.root.children)
@@ -756,6 +753,26 @@ void Profiler::print_node_recursive(std::ostream &os, AggNode const *n, double /
         AggNode const *node;
         int            depth;
     };
+
+    // Each zone's inclusive time, from one pass over the subtree: a node's own time plus its
+    // children's inclusive times, children first.
+    std::unordered_map<AggNode const *, ns> inclusive;
+    {
+        std::vector<AggNode const *> order{n};
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            for (auto const &child : order[k]->children) {
+                order.push_back(child.second.get());
+            }
+        }
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            ns total = (*it)->total_exclusive;
+            for (auto const &child : (*it)->children) {
+                total += inclusive.at(child.second.get());
+            }
+            inclusive.emplace(*it, total);
+        }
+    }
+
     std::vector<Frame> work;
     work.push_back({n, depth});
 
@@ -766,6 +783,7 @@ void Profiler::print_node_recursive(std::ostream &os, AggNode const *n, double /
 
         std::string const indent(static_cast<size_t>(2) * static_cast<size_t>(f.depth), ' ');
         double const      excl_ms = ns_to_ms(node->total_exclusive);
+        double const      incl_ms = ns_to_ms(inclusive.at(node));
 
         std::string name = indent + node->name;
         if (name.size() > 60)
@@ -811,14 +829,14 @@ void Profiler::print_node_recursive(std::ostream &os, AggNode const *n, double /
             }
         }
 
-        line(os, " {:10.3f}  {:10}  {:13}  {:<60}  {}  {:<}{}", excl_ms, node->call_count, mean_str, name, file_field, node->function,
-             annotations_str);
+        line(os, " {:10.3f}  {:10.3f}  {:10}  {:13}  {:<60}  {}  {:<}{}", excl_ms, incl_ms, node->call_count, mean_str, name, file_field,
+             node->function, annotations_str);
 
         if (detailed) {
             double const min_ms = ns_to_ms(node->exclusive_min);
             double const max_ms = ns_to_ms(node->exclusive_max);
             double const avg_ms = (node->call_count > 0) ? (ns_to_ms(node->total_exclusive) / static_cast<double>(node->call_count)) : 0.0;
-            line(os, "{:6}   {:>10.3f}  (min {:>6.3f}  max {:>6.3f}  avg {:>6.3f})", "", excl_ms, min_ms, max_ms, avg_ms);
+            line(os, "{:6}   excl {:>10.3f}  (min {:>6.3f}  max {:>6.3f}  avg {:>6.3f})", "", excl_ms, min_ms, max_ms, avg_ms);
             if (!node->counters_total.empty()) {
                 std::string counters = fmt::format("{:6}   Counters:", "");
                 for (auto const &c : node->counters_total) {

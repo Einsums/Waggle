@@ -121,6 +121,50 @@ TEST_CASE("Profiler print produces output", "[profiler][consumer]") {
     REQUIRE(output.find("print_out_test") != std::string::npos);
 }
 
+// The report's first column is a zone's own time, which leaves out its nested zones, so an outer
+// zone that only waits on an inner one shows almost nothing there. The second column puts the
+// nested time back, which is what a reader comparing an outer zone with its children needs.
+TEST_CASE("Profiler print shows exclusive and inclusive time", "[profiler][consumer]") {
+    auto &prof = Profiler::instance();
+
+    prof.push("report_outer");
+    prof.push("report_inner");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    prof.pop();
+    prof.pop();
+
+    wait_for_drain();
+
+    std::ostringstream oss;
+    prof.print(false, oss);
+    std::string const output = oss.str();
+    REQUIRE(output.find("excl(ms)") != std::string::npos);
+    REQUIRE(output.find("incl(ms)") != std::string::npos);
+
+    // The first two numbers on a zone's line: its exclusive and inclusive milliseconds.
+    auto const columns = [&](std::string const &name) {
+        std::istringstream lines(output);
+        std::string        text;
+        while (std::getline(lines, text)) {
+            if (text.find(" " + name + " ") != std::string::npos) {
+                std::istringstream fields(text);
+                double             excl = -1.0;
+                double             incl = -1.0;
+                fields >> excl >> incl;
+                return std::array<double, 2>{excl, incl};
+            }
+        }
+        FAIL("no report line for " << name);
+        return std::array<double, 2>{};
+    };
+    auto const outer = columns("report_outer");
+    auto const inner = columns("report_inner");
+    CHECK(inner[0] >= 5.0);
+    CHECK(inner[1] == inner[0]); // a leaf's inclusive time is its own
+    CHECK(outer[0] < inner[0]);
+    CHECK(outer[1] >= outer[0] + inner[0] - 0.002); // three decimals, so allow the last digit
+}
+
 TEST_CASE("WAGGLE_ZONE macro works", "[profiler][consumer]") {
     {
         WAGGLE_ZONE("labeled_macro_{}", 42);
@@ -384,7 +428,7 @@ TEST_CASE("The report's thread total includes nested zones", "[profiler][consume
     std::ostringstream report;
     prof.print(false, report);
     std::string const text   = report.str();
-    std::string const header = fmt::format("Thread: report-total-test ({})  (total exclusive:", tid);
+    std::string const header = fmt::format("Thread: report-total-test ({})  (total:", tid);
     auto const        at     = text.find(header);
     REQUIRE(at != std::string::npos);
     double const shown = std::stod(text.substr(at + header.size()));
