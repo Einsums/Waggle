@@ -68,6 +68,15 @@ jobs:
       - name: Build
         run: cmake --build build --target all waggle_tests
 
+      - name: Show what the sources can do here
+        # ctest says nothing about a skipped test, and runners differ in what their PMU passes
+        # through, so this says why a roofline or sampling test skips.
+        env:
+          WAGGLE_SOURCES: counters,energy,numa,openmp,roofline,sampling,signposts
+          WAGGLE_REPORT: "false"
+          PYTHONPATH: build/python
+        run: python .github/scripts/source_status.py
+
       - name: Test
         run: ctest --test-dir build --output-on-failure -j4
 
