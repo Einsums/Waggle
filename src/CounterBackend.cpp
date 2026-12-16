@@ -15,8 +15,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <numeric>
+#include <random>
 #include <string>
 #include <utility>
+#include <vector>
 
 #if defined(__linux__)
 #    include <linux/perf_event.h>
@@ -24,6 +27,9 @@
 #    include <sys/mman.h>
 #    include <sys/syscall.h>
 #    include <unistd.h>
+#    if defined(__x86_64__)
+#        include <immintrin.h>
+#    endif
 #elif defined(__APPLE__)
 #    include <sys/syscall.h>
 #    include <sys/sysctl.h>
@@ -31,6 +37,23 @@
 #endif
 
 WAGGLE_NAMESPACE_BEGIN
+
+auto llc_probe_refusal(uint64_t lines, uint64_t misses, uint64_t time_enabled, uint64_t time_running) -> std::string {
+    if (lines == 0 || time_running == 0) {
+        return {}; // the event never reached the PMU, so its count says nothing about the event
+    }
+    // Scaled to the whole window, as a multiplexed count is. Every line read missed every cache, so
+    // a working event counts about one miss a line; the prefetchers, which could hide some, cannot
+    // follow a random chain with a line's gap between neighbours. A quarter leaves room for an event
+    // that counts demand misses only on some lines, and none for one that counts nothing.
+    double const counted = static_cast<double>(misses) * static_cast<double>(time_enabled) / static_cast<double>(time_running);
+    if (4.0 * counted >= static_cast<double>(lines)) {
+        return {};
+    }
+    return fmt::format("the last-level cache miss event counted {:.0f} misses over {} lines read from memory, so it cannot estimate "
+                       "DRAM bytes here; a hypervisor that passes the FLOP events through often accepts this event and never counts it",
+                       counted, lines);
+}
 
 #if defined(__linux__)
 
@@ -476,6 +499,64 @@ auto intel_fp_arith(int model) -> bool {
     return std::ranges::find(kModels, model) != std::end(kModels);
 }
 
+/// Check that the cache-miss event counts on this machine: flush lines from every cache, read each
+/// once, and see what the event made of it. Empty when it counts, or the check could not run (the
+/// event refused, which the threads' own opens report, or a processor without clflush).
+auto llc_probe() -> std::string {
+#    if defined(__x86_64__)
+    struct perf_event_attr pe{};
+    pe.type           = PERF_TYPE_HARDWARE;
+    pe.size           = sizeof(pe);
+    pe.config         = PERF_COUNT_HW_CACHE_MISSES;
+    pe.disabled       = 1;
+    pe.exclude_kernel = 1;
+    pe.exclude_hv     = 1;
+    pe.read_format    = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
+    int const fd      = static_cast<int>(perf_event_open(&pe, 0, -1, -1, 0));
+    if (fd < 0) {
+        return {};
+    }
+    // 4096 lines, each with an unused line after it, so the adjacent-line prefetcher fetches lines
+    // nobody reads; each read line holds the index of the next in a random chain, so every read
+    // waits on the last and no stream prefetcher finds a pattern. 512 KB, and about 0.5 ms.
+    constexpr std::size_t    kLines  = 4096;
+    constexpr std::size_t    kStride = 128 / sizeof(std::size_t);
+    std::vector<std::size_t> chain(kLines * kStride);
+    std::vector<std::size_t> order(kLines);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::shuffle(order.begin() + 1, order.end(), std::mt19937_64{0x5741474c45ULL});
+    for (std::size_t i = 0; i < kLines; ++i) {
+        chain[order[i] * kStride] = order[(i + 1) % kLines] * kStride;
+    }
+    for (std::size_t i = 0; i < kLines; ++i) {
+        _mm_clflush(&chain[i * kStride]);
+    }
+    _mm_mfence();
+
+    ioctl(fd, PERF_EVENT_IOC_RESET, 0);
+    ioctl(fd, PERF_EVENT_IOC_ENABLE, 0);
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < kLines; ++i) {
+        at = chain[at];
+    }
+    ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+    struct {
+        uint64_t value;
+        uint64_t time_enabled;
+        uint64_t time_running;
+    } reading{};
+    bool const read_ok = ::read(fd, &reading, sizeof(reading)) == static_cast<ssize_t>(sizeof(reading));
+    ::close(fd);
+    // The chain ends where it began, which the compiler cannot know, so the reads stay.
+    if (!read_ok || at != 0) {
+        return {};
+    }
+    return llc_probe_refusal(kLines, reading.value, reading.time_enabled, reading.time_running);
+#    else
+    return {};
+#    endif
+}
+
 } // namespace
 
 auto use_roofline_counters(std::string const &precision, std::string &why_not) -> bool {
@@ -495,6 +576,10 @@ auto use_roofline_counters(std::string const &precision, std::string &why_not) -
         why_not = fmt::format("Waggle knows the FLOP events of Intel cores from Broadwell on, not this CPU's ({} family {} model {:#x}); "
                               "AMD and Arm wait for their events to be checked on real machines",
                               cpu.vendor.empty() ? "unknown" : cpu.vendor, cpu.family, cpu.model);
+        return false;
+    }
+    if (auto why = llc_probe(); !why.empty()) {
+        why_not = std::move(why);
         return false;
     }
     // FP_ARITH_INST_RETIRED umasks, scalar then 128-, 256- and 512-bit packed, with the operations

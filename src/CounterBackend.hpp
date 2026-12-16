@@ -85,12 +85,21 @@ class NoopCounterBackend : public CounterBackend {
     [[nodiscard]] auto describe() const -> std::string override { return "none"; }
 };
 
+/// The roofline source's check of its cache-miss event, before it takes the event as a measure of
+/// DRAM bytes: @p lines lines were flushed from every cache and read once each, and the event
+/// counted @p misses while it was enabled for @p time_enabled and on the PMU for @p time_running.
+/// Empty when the count is plausible or the check could not tell (the event never ran); otherwise
+/// why the source cannot estimate bytes here. A hypervisor can pass a processor's FLOP events
+/// through and accept the cache-miss event without ever counting it, so it reads zero.
+WAGGLE_EXPORT auto llc_probe_refusal(uint64_t lines, uint64_t misses, uint64_t time_enabled, uint64_t time_running) -> std::string;
+
 #ifdef __linux__
 /// Use the roofline source's counters in every thread that opens them from now on: cycles,
 /// instructions, FLOPs and last-level cache misses (as bytes), in place of the counters source's
 /// cycles, instructions, cache and branch misses. @p precision is "fp64" or "fp32". False, with
-/// @p why_not set, when this CPU's FLOP events are not known, or a thread opened its counters
-/// already: the set is the process's, so it is chosen before any thread counts.
+/// @p why_not set, when this CPU's FLOP events are not known, its cache-miss event counts nothing
+/// (see llc_probe_refusal), or a thread opened its counters already: the set is the process's, so
+/// it is chosen before any thread counts.
 WAGGLE_EXPORT auto use_roofline_counters(std::string const &precision, std::string &why_not) -> bool;
 
 /// Whether the process's counters are the roofline set, and what they count, for its status.

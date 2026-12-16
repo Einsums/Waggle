@@ -144,6 +144,7 @@ Each zone's floating-point operations and an estimate of the bytes it moved to a
   Intel cores from Broadwell on are known, servers and client parts without efficiency cores; the events of AMD and Arm cores wait to be checked on real machines, and until then the source says it is unavailable there.
 * **Bytes** are last-level cache misses times 64, per thread: an estimate, exact in whom it credits but low for streaming code, as lines the hardware prefetches are not misses.
   A zone that streams 512 MB counts roughly half of it.
+  Before taking the event, the source flushes 4096 lines from every cache and reads each once, about half a millisecond; where the event counts far fewer misses than that, as on virtual machines whose hypervisor passes the FLOP events through but not this one, the source says it is unavailable rather than give every zone zero bytes.
 
 ``waggle cpu`` also says what the numbers mean, zone by zone, in *findings* that name the numbers behind them: one line taking 30% or more of a zone's samples, 30% or more of them in a library called from one line, compute-bound work at under 25% of a core's peak, moving over twice the compulsory DRAM bytes, 1.2x or more the FLOPs it needs, four times its ideal time or more, and the ``numa`` source's placement findings.
 They read only the summary's neutral numbers, so they hold whatever measured them.

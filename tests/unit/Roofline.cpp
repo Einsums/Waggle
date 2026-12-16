@@ -252,6 +252,25 @@ TEST_CASE("A zone that streams memory misses the last-level cache, and one in re
     CHECK(streams > 100 * registers);
 }
 
+// A GitHub runner passed the FLOP events through and accepted the last-level cache miss event, which
+// then counted nothing: the source said active, every zone's bytes were zero, and the roofline tests
+// failed rather than skipped. The source now reads flushed lines before it takes the event, and a
+// count far below one miss a line makes it unavailable, saying why.
+TEST_CASE("The cache-miss check turns down an event that counts nothing", "[backend]") {
+    auto const dead = waggle::llc_probe_refusal(4096, 0, 1000, 1000);
+    CHECK(dead.find("counted 0 misses over 4096 lines") != std::string::npos);
+    CHECK(dead.find("hypervisor") != std::string::npos);
+    CHECK_FALSE(waggle::llc_probe_refusal(4096, 900, 1000, 1000).empty()); // under a quarter
+    CHECK(waggle::llc_probe_refusal(4096, 4100, 1000, 1000).empty());
+    CHECK(waggle::llc_probe_refusal(4096, 1024, 1000, 1000).empty()); // a quarter: demand misses on some lines only
+    // Multiplexed: 400 counted in half the window stands for 800, under a quarter; 600 counted
+    // in a tenth of it stands for 6000.
+    CHECK_FALSE(waggle::llc_probe_refusal(4096, 400, 1000, 500).empty());
+    CHECK(waggle::llc_probe_refusal(4096, 600, 1000, 100).empty());
+    // An event that never reached the PMU says nothing about the event.
+    CHECK(waggle::llc_probe_refusal(4096, 0, 1000, 0).empty());
+}
+
 #ifdef __linux__
 TEST_CASE("Each refusal of perf_event_open says what to change", "[backend]") {
     // The kernel's level refuses a process watching itself: name it, and the sysctl that fixes it.
