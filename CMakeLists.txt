@@ -10,7 +10,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
   Waggle
-  VERSION 1.1.1
+  VERSION 1.2.0
   DESCRIPTION "A low-overhead tracing profiler that several libraries in one process share"
   LANGUAGES CXX
 )
