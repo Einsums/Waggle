@@ -342,6 +342,13 @@ namespace {
 
 std::atomic<uint64_t> g_sink{0};
 
+// The loops' counts, read at run time. With constants, the compiler folds them into the loops,
+// which then begin at the function's first instruction, inside the prologue the line table credits
+// to the function's opening line; and a sample taken by suspending the thread (macOS) names the
+// instruction about to run, in a tight loop always its first, so the loop's time would go there.
+uint64_t volatile g_hot_count  = 9'000'000;
+uint64_t volatile g_cool_count = 1'000'000;
+
 // The two loops of the hot_line program, each on a line of its own, marked so the test finds the
 // lines; noinline, so each is a function of its own in the machine code too.
 [[gnu::noinline]] auto hot_loop(uint64_t n) -> uint64_t {
@@ -370,8 +377,8 @@ TEST_CASE("Sampling - a program with one hot line", "[.hot_line]") {
     auto const end  = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < end) {
         prof.push("hot_line", "test.cpp", 30, "test");
-        g_sink += hot_loop(9'000'000);
-        g_sink += cool_loop(1'000'000);
+        g_sink += hot_loop(g_hot_count);
+        g_sink += cool_loop(g_cool_count);
         prof.pop();
     }
 }

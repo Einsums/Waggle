@@ -6,8 +6,21 @@
 The collector saves raw addresses and a module map: each loaded file's path, load base, executable
 ranges, and its GNU build id, or where it has none (conda-forge links none) its size and time.
 Here an address finds its module, the module's file is checked to be the one that ran, and its
-addresses go to ``llvm-symbolizer`` when it is on the path, else ``addr2line``, in one batch per
-module. A rebuilt or missing file is reported, not read: its lines would be wrong.
+addresses go to a symbolizer in one batch per module. A rebuilt or missing file is reported, not
+read: its lines would be wrong.
+
+On Linux the symbolizer is ``llvm-symbolizer`` when it is on the path, else ``addr2line``.
+On macOS the build id is the image's Mach-O UUID, and the map also gives where each image's header
+was mapped (``image``) and whether it came from the dyld shared cache. Line information there is in a
+dSYM or, as a build leaves it, in the object files the image's debug map names. ``llvm-symbolizer``
+reads a dSYM but not a debug map, and nothing but ``atos`` reads the shared cache, so a module with a
+dSYM goes to ``llvm-symbolizer`` when it is on the path and every other module to ``atos``.
+
+An instruction the compiler gave no line of its own (line 0: a register copy, a spill) takes the line
+of the next instruction that has one, within the same function, and says so (``Location.line_from``).
+A sample names the instruction about to run when the thread was stopped, which in a tight loop is
+the loop's first instruction every time, and compilers often make that one a line-0 copy; credited
+as it stands, the loop's time would have no line.
 
 An address inside inlined code has a chain of frames, innermost first: the innermost is where the
 time went (``new_allocator.h:151``), the outermost the function the code was compiled into and the
@@ -17,13 +30,14 @@ line in it (``Contract.cpp:212`` in ``pack_b``). Both are kept.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import elf
+from . import elf, macho
 
 
 def short_name(name: str) -> str:
@@ -83,6 +97,9 @@ class Location:
     module: str = ""  # the module's path; empty when no module covers the address
     offset: int = 0  # the address in the module's file, as addr2line and objdump take it
     frames: tuple[Frame, ...] = ()  # innermost first; empty when it could not be resolved
+    #: The address whose line @ref frames gives, when the instruction has no line of its own; 0 when
+    #: the frames are the instruction's own.
+    line_from: int = 0
 
     @property
     def inner(self) -> Frame | None:
@@ -116,14 +133,57 @@ class Result:
     problems: dict[str, str] = field(default_factory=dict)
 
 
-def _tool() -> tuple[str, list[str]] | None:
-    """The symbolizer and its arguments before the file: llvm-symbolizer, else addr2line."""
+@dataclass(frozen=True)
+class Tool:
+    """A symbolizer: the command before the module's addresses, and which output it prints."""
+
+    program: str
+    args: tuple[str, ...]
+    style: str  # "gnu" (addr2line, llvm-symbolizer) or "atos"
+
+    @property
+    def name(self) -> str:
+        return Path(self.program).name
+
+
+def _gnu_tool() -> Tool | None:
+    """llvm-symbolizer, else addr2line, with their arguments before the file."""
     if path := shutil.which("llvm-symbolizer"):
-        return path, ["--output-style=GNU", "--addresses", "--functions=linkage", "--demangle", "--inlines", "--obj"]
+        return Tool(path, ("--output-style=GNU", "--addresses", "--functions=linkage", "--demangle", "--inlines", "--obj"), "gnu")
     for name in (os.environ.get("ADDR2LINE", ""), "addr2line"):
         if name and (path := shutil.which(name)):
-            return path, ["-a", "-f", "-C", "-i", "-e"]
+            return Tool(path, ("-a", "-f", "-C", "-i", "-e"), "gnu")
     return None
+
+
+def _is_mach(module: dict[str, Any]) -> bool:
+    """Whether the macOS collector recorded @p module, which then has an ``image`` address."""
+    return "image" in module
+
+
+def tool_for(module: dict[str, Any]) -> Tool | None:
+    """The symbolizer that can read @p module's lines, as the module docstring says; None if none is on the path."""
+    if not _is_mach(module):
+        return _gnu_tool()
+    llvm = shutil.which("llvm-symbolizer")
+    if llvm and not module.get("shared_cache") and Path(f"{module['path']}.dSYM").is_dir():
+        return Tool(llvm, ("--output-style=GNU", "--addresses", "--functions=linkage", "--demangle", "--inlines", "--obj"), "gnu")
+    if atos := shutil.which("atos"):
+        # Addresses are the image's own; -l gives where the image starts in them, the header's
+        # address less the slide, which also finds an image in the shared cache.
+        load = int(module.get("image", "0x0"), 16) - int(module.get("base", "0x0"), 16)
+        return Tool(atos, ("-fullPath", "-i", "-l", f"{load:#x}", "-o"), "atos")
+    if llvm and not module.get("shared_cache"):
+        return Tool(llvm, ("--output-style=GNU", "--addresses", "--functions=linkage", "--demangle", "--inlines", "--obj"), "gnu")
+    return None
+
+
+def _no_tool(module: dict[str, Any]) -> str:
+    if not _is_mach(module):
+        return "neither llvm-symbolizer nor addr2line is on the path"
+    if module.get("shared_cache"):
+        return "in the dyld shared cache, which only atos reads, and atos is not on the path"
+    return "neither atos nor llvm-symbolizer is on the path"
 
 
 def module_problem(module: dict[str, Any]) -> str:
@@ -131,9 +191,14 @@ def module_problem(module: dict[str, Any]) -> str:
     path = Path(module.get("path", ""))
     if not has_file(str(module.get("path", ""))):
         return "no file (code the kernel or a loader made)"
+    if module.get("shared_cache"):
+        # atos reads the machine's shared cache, not a file; the file on disk, if any, is a stub.
+        return ""
     if not path.is_file():
         return "the file is gone"
     recorded = module.get("build_id", "")
+    if recorded and _is_mach(module):
+        return "" if recorded in macho.uuids(path) else "rebuilt since the run (its UUID differs)"
     if recorded:
         found = elf.build_id(path)
         return "" if found == recorded else "rebuilt since the run (its build id differs)"
@@ -185,32 +250,101 @@ def parse_gnu_output(text: str) -> dict[int, tuple[Frame, ...]]:
     return out
 
 
-_cache: dict[tuple[str, str, int, int], dict[int, tuple[Frame, ...]]] = {}
+_ATOS_FRAME = re.compile(r"^(?P<function>.+?) \(in (?P<image>[^)]*)\)(?: \((?P<file>.+):(?P<line>\d+)\)| \+ \d+)?$")
 
 
-def _resolve(tool: tuple[str, list[str]], module: dict[str, Any], offsets: list[int]) -> dict[int, tuple[Frame, ...]]:
-    key = (module["path"], module.get("build_id", ""), module.get("size", 0), module.get("mtime_ns", 0))
+def parse_atos_output(text: str, addresses: list[int]) -> dict[int, tuple[Frame, ...]]:
+    """``atos -i`` output for @p addresses, in their order: for each, a line per frame, innermost
+    first, ``function (in image) (file:line)``, or ``function (in image) + offset`` where it knows no
+    line, then a blank line. An address it cannot name prints as itself: no frames."""
+    groups = [g.splitlines() for g in re.split(r"\n\s*\n", text.strip("\n")) if g.strip()]
+    out: dict[int, tuple[Frame, ...]] = {}
+    if len(groups) != len(addresses):
+        return out  # misaligned: better unnamed than named wrongly
+    for address, lines in zip(addresses, groups):
+        frames = []
+        for line in lines:
+            m = _ATOS_FRAME.match(line.strip())
+            if m is None:
+                continue
+            number = int(m["line"]) if m["line"] else 0
+            frames.append(Frame(short_name(m["function"]), m["file"] if number else "", number))
+        out[address] = tuple(frames)
+    return out
+
+
+_cache: dict[tuple[str, str, int, int, str], dict[int, tuple[Frame, ...]]] = {}
+
+
+def _resolve(tool: Tool, module: dict[str, Any], offsets: list[int]) -> dict[int, tuple[Frame, ...]]:
+    key = (module["path"], module.get("build_id", ""), module.get("size", 0), module.get("mtime_ns", 0), tool.name)
     known = _cache.setdefault(key, {})
     wanted = sorted(set(offsets) - known.keys())
     if wanted:
-        program, args = tool
         proc = subprocess.run(
-            [program, *args, module["path"]],
+            [tool.program, *tool.args, module["path"]],
             input="\n".join(f"{o:#x}" for o in wanted) + "\n",
             capture_output=True,
             text=True,
             timeout=300,
             check=False,
         )
-        known.update(parse_gnu_output(proc.stdout))
+        known.update(parse_atos_output(proc.stdout, wanted) if tool.style == "atos" else parse_gnu_output(proc.stdout))
     return {o: known.get(o, ()) for o in offsets}
+
+
+#: How far past a line-0 instruction to look for the next line, in bytes: eight arm64 instructions,
+#: about as many x86-64 ones.
+LINE_LOOKAHEAD = 32
+
+
+def _lineless(frames: tuple[Frame, ...]) -> bool:
+    """Whether @p frames name a function but no line: an instruction the compiler gave line 0."""
+    return bool(frames) and frames[0].line == 0 and bool(frames[-1].function)
+
+
+def next_line(offset: int, frames: dict[int, tuple[Frame, ...]]) -> int | None:
+    """The first offset after @p offset, within @ref LINE_LOOKAHEAD bytes, whose frames have a line
+    in the same function as @p offset's; None if there is none. @p frames holds every offset looked at."""
+    own = frames.get(offset, ())
+    for after in range(offset + 1, offset + LINE_LOOKAHEAD + 1):
+        found = frames.get(after, ())
+        if not found or found[-1].function != own[-1].function:
+            return None  # past the function's end
+        if found[0].line:
+            return after
+    return None
+
+
+def _with_lines(tool: Tool, module: dict[str, Any], offsets: list[int]) -> dict[int, tuple[tuple[Frame, ...], int]]:
+    """Each of @p offsets' frames, and the offset whose line they give (0 for its own)."""
+    frames = _resolve(tool, module, offsets)
+    lineless = [o for o in offsets if _lineless(frames[o])]
+    if lineless:
+        ahead = sorted({o + k for o in lineless for k in range(1, LINE_LOOKAHEAD + 1)} - frames.keys())
+        frames.update(_resolve(tool, module, ahead))
+    out: dict[int, tuple[tuple[Frame, ...], int]] = {}
+    for o in offsets:
+        if o in lineless and (after := next_line(o, frames)) is not None:
+            out[o] = (frames[after], after)
+        else:
+            out[o] = (frames[o], 0)
+    return out
+
+
+def own_lines(module: dict[str, Any], offsets: list[int]) -> dict[int, int]:
+    """The line of each of @p offsets in @p module's file, its own and innermost, 0 where it has none:
+    for a listing of machine code, where an instruction's line is not moved."""
+    tool = tool_for(module)
+    if tool is None or module_problem(module):
+        return {}
+    return {o: f[0].line if f else 0 for o, f in _resolve(tool, module, offsets).items()}
 
 
 def symbolize(modules: list[dict[str, Any]], addresses: list[int]) -> Result:
     """Name each of @p addresses through @p modules, the ``cpu`` extension's module map."""
     result = Result()
-    tool = _tool()
-    result.tool = Path(tool[0]).name if tool else ""
+    used: set[str] = set()
     by_module: dict[str, tuple[dict[str, Any], list[int]]] = {}
     for address in set(addresses):
         module = _module_of(modules, address)
@@ -220,10 +354,15 @@ def symbolize(modules: list[dict[str, Any]], addresses: list[int]) -> Result:
         by_module.setdefault(module["path"], (module, []))[1].append(address)
     for path, (module, members) in by_module.items():
         base = int(module.get("base", "0x0"), 16)
-        problem = module_problem(module) or ("" if tool else "neither llvm-symbolizer nor addr2line is on the path")
-        frames = {} if problem else _resolve(tool, module, [a - base for a in members])  # type: ignore[arg-type]
+        tool = tool_for(module)
+        problem = module_problem(module) or ("" if tool else _no_tool(module))
+        frames = {} if problem or tool is None else _with_lines(tool, module, [a - base for a in members])
         if problem:
             result.problems[path] = problem
+        elif tool is not None:
+            used.add(tool.name)
         for address in members:
-            result.locations[address] = Location(address, path, address - base, frames.get(address - base, ()))
+            found, line_from = frames.get(address - base, ((), 0))
+            result.locations[address] = Location(address, path, address - base, found, line_from + base if line_from else 0)
+    result.tool = ", ".join(sorted(used)) if used else (tool.name if (tool := _gnu_tool()) else "")
     return result

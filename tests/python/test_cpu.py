@@ -17,11 +17,13 @@ from collections import Counter
 
 import pytest
 
-from waggle import cpu, elf
+import struct
+
+from waggle import cpu, elf, macho, symbolize
 from waggle.cli import main
 from waggle.model import ProfileNode
 from waggle.session import session_from_dict
-from waggle.symbolize import Frame, Location, Result, module_problem, parse_gnu_output, short_name
+from waggle.symbolize import Frame, Location, Result, module_problem, next_line, parse_atos_output, parse_gnu_output, short_name
 from waggle.widgets.panels import node_details
 
 
@@ -199,6 +201,137 @@ def test_a_file_changed_since_the_run_is_not_read(tmp_path):
     assert "changed" in module_problem({"path": str(copy), "size": st.st_size, "mtime_ns": st.st_mtime_ns})
     assert "gone" in module_problem({"path": str(tmp_path / "missing")})
     assert "no file" in module_problem({"path": "linux-vdso.so.1"})
+
+
+def _macho(uuid: bytes, symbols: list[tuple[str, int, int]], text: tuple[int, int] = (0x1_0000_0400, 0x100)) -> bytes:
+    """A 64-bit Mach-O image with @p uuid, one __TEXT,__text section at @p text (address, size), and
+    @p symbols as (name, type, value) nlist entries."""
+    strings = b"\x00"
+    entries = b""
+    for name, kind, value in symbols:
+        entries += struct.pack("<IBBHQ", len(strings), kind, 1 if kind == 0x0F else 0, 0, value)
+        strings += name.encode() + b"\x00"
+    uuid_cmd = struct.pack("<II", 0x1B, 24) + uuid
+    section = struct.pack("<16s16sQQIIIIIIII", b"__text", b"__TEXT", text[0], text[1], 0, 0, 0, 0, 0x8000_0400, 0, 0, 0)
+    segment = struct.pack("<II16sQQQQiiII", 0x19, 72 + 80, b"__TEXT", text[0] & ~0xFFF, 0x1000, 0, 0x1000, 5, 5, 1, 0) + section
+    commands_size = len(uuid_cmd) + len(segment) + 24
+    symoff = 32 + commands_size
+    symtab = struct.pack("<IIIIII", 0x2, 24, symoff, len(symbols), symoff + len(entries), len(strings))
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100_000C, 0, 2, 3, commands_size, 0, 0)
+    return header + uuid_cmd + segment + symtab + entries + strings
+
+
+def _fat(*images: tuple[int, bytes]) -> bytes:
+    """A universal file of @p images, each (cputype, bytes), at 4 KB boundaries."""
+    head = struct.pack(">II", 0xCAFEBABE, len(images))
+    body = b""
+    offset = 0x1000
+    for cputype, image in images:
+        head += struct.pack(">IIIII", cputype, 0, offset + len(body), len(image), 12)
+        body += image + b"\x00" * (-len(image) % 0x1000)
+    return head + b"\x00" * (offset - len(head)) + body
+
+
+def test_a_mach_o_file_gives_its_uuid_and_function_extents(tmp_path):
+    uuid = bytes(range(16))
+    symbols = [("_f", 0x0F, 0x1_0000_0400), ("_g", 0x0F, 0x1_0000_0440), ("/tmp/f.o", 0x66, 0), ("_printf", 0x01, 0)]
+    path = tmp_path / "prog"
+    path.write_bytes(_macho(uuid, symbols))
+    assert macho.is_macho(path) and macho.uuids(path) == {uuid.hex()}
+    # No sizes in Mach-O: each function runs to the next symbol, the last to the section's end;
+    # debug-map and undefined entries are not functions.
+    assert macho.functions(path) == (elf.Function(0x1_0000_0400, 0x40, "f"), elf.Function(0x1_0000_0440, 0xC0, "g"))
+    assert macho.function_at(path, 0x1_0000_0450).name == "g"
+    assert macho.function_at(path, 0x1_0000_0500) is None
+    assert not macho.is_macho(tmp_path / "missing") and macho.uuids(tmp_path / "missing") == set()
+
+
+def test_a_universal_file_gives_every_uuid_and_the_named_images_functions(tmp_path):
+    arm, intel = bytes([1] * 16), bytes([2] * 16)
+    path = tmp_path / "universal"
+    path.write_bytes(_fat((0x0100_0007, _macho(intel, [("_x86", 0x0F, 0x1_0000_0400)])),
+                          (0x0100_000C, _macho(arm, [("_arm", 0x0F, 0x1_0000_0400)]))))  # fmt: skip
+    assert macho.uuids(path) == {arm.hex(), intel.hex()}
+    assert [f.name for f in macho.functions(path, intel.hex())] == ["x86"]
+    assert [f.name for f in macho.functions(path, arm.hex())] == ["arm"]
+
+
+def test_a_mach_o_module_is_checked_by_its_uuid_and_a_shared_cache_one_not_at_all(tmp_path):
+    path = tmp_path / "prog"
+    path.write_bytes(_macho(bytes(range(16)), []))
+    module = {"path": str(path), "build_id": bytes(range(16)).hex(), "base": "0x0", "image": "0x100000000"}
+    assert module_problem(module) == ""
+    assert "rebuilt" in module_problem(dict(module, build_id="00" * 16))
+    assert module_problem({"path": "/usr/lib/system/libsystem_c.dylib", "build_id": "00" * 16, "image": "0x1", "shared_cache": True}) == ""
+
+
+def test_a_mach_o_module_goes_to_the_symbolizer_that_can_read_its_lines(tmp_path, monkeypatch):
+    path = tmp_path / "prog"
+    path.write_bytes(b"")
+    module = {"path": str(path), "base": "0x4000", "image": "0x100004000"}
+    tools = {"atos": "/usr/bin/atos", "llvm-symbolizer": "/opt/bin/llvm-symbolizer"}
+    monkeypatch.setattr(symbolize.shutil, "which", lambda name: tools.get(name))
+    # No dSYM: only atos reads the debug map; -l is the header's address less the slide.
+    atos = symbolize.tool_for(module)
+    assert atos is not None and atos.style == "atos" and atos.args[atos.args.index("-l") + 1] == "0x100000000"
+    (tmp_path / "prog.dSYM").mkdir()
+    assert symbolize.tool_for(module).name == "llvm-symbolizer"
+    # The shared cache is read by atos alone.
+    assert symbolize.tool_for(dict(module, shared_cache=True)).name == "atos"
+    tools.clear()
+    assert symbolize.tool_for(dict(module, shared_cache=True)) is None
+    assert "only atos" in symbolize._no_tool(dict(module, shared_cache=True))
+
+
+ATOS_OUTPUT = """std::__1::vector<int>::begin() const (in prog) (/inc/c++/v1/vector.h:354)
+int ns::hot<int>(std::__1::vector<int> const&) (in prog) (/src/i.cpp:4)
+
+int ns::hot<int>(std::__1::vector<int> const&) (in prog) (/src/i.cpp:0)
+
+0x10
+
+os_unfair_lock_lock (in libsystem_platform.dylib) + 20
+
+"""
+
+
+def test_atos_output_gives_each_address_its_frames_innermost_first():
+    frames = parse_atos_output(ATOS_OUTPUT, [0x100, 0x104, 0x10, 0x200])
+    assert frames[0x100] == (Frame("std::__1::vector<int>::begin", "/inc/c++/v1/vector.h", 354), Frame("ns::hot<int>", "/src/i.cpp", 4))
+    assert frames[0x104] == (Frame("ns::hot<int>", "", 0),)
+    assert frames[0x10] == ()
+    assert frames[0x200] == (Frame("os_unfair_lock_lock", "", 0),)
+    # One group per address, or none named: a misaligned answer would name addresses wrongly.
+    assert parse_atos_output(ATOS_OUTPUT, [0x100, 0x104]) == {}
+
+
+def test_an_instruction_without_a_line_takes_the_next_line_in_its_function():
+    loop = (Frame("hot_loop", "/src/s.cpp", 357),)
+    frames = {0x5C: (Frame("hot_loop", "", 0),), 0x5D: (Frame("hot_loop", "", 0),), 0x60: loop}
+    frames.update({0x5E: frames[0x5D], 0x5F: frames[0x5D]})
+    assert next_line(0x5C, frames) == 0x60
+    # Not past the function's end, and not into another function.
+    assert next_line(0x5C, {0x5C: frames[0x5C], 0x5D: (Frame("other", "/src/s.cpp", 9),)}) is None
+    assert next_line(0x5C, {0x5C: frames[0x5C]}) is None
+
+
+def test_hot_lines_count_the_samples_given_the_next_line():
+    loop = (Frame("hot_loop", "/src/s.cpp", 357),)
+    result = Result(locations={0x5C: Location(0x5C, "/bin/prog", 0x5C, loop, line_from=0x60), 0x60: Location(0x60, "/bin/prog", 0x60, loop)})
+    [row] = cpu.hot_lines(Counter({0x5C: 90, 0x60: 10}), result)
+    assert row["line"] == 357 and row["samples"] == 100 and row["moved"] == 90
+    text = cpu._text_lines({"name": "z", "samples": 100, "hot_lines": [row], "hot_functions": []}, 0)
+    assert "90 of them on instructions with no line of their own" in text
+
+
+def test_the_machine_code_listing_shows_where_instructions_have_no_line():
+    data = {"function": "hot_loop", "module": "/bin/prog", "samples_pct": 90.0, "name": "z", "line": None, "instructions": [
+        {"address": "0x40", "text": "cbz x0", "line": 357, "samples": 0, "samples_pct": 0.0},
+        {"address": "0x5c", "text": "mov x11, x10", "line": None, "samples": 90, "samples_pct": 90.0},
+        {"address": "0x60", "text": "madd", "line": 357, "samples": 0, "samples_pct": 0.0},
+    ]}  # fmt: skip
+    text = cpu._text_asm(data)
+    assert text.index("line 357") < text.index("no line of its own") < text.index("mov x11") < text.rindex("line 357")
 
 
 def test_the_detail_panel_shows_a_zones_hot_lines():

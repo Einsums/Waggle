@@ -36,6 +36,10 @@
 #    include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+#    include <sys/sysctl.h>
+#endif
+
 #if defined(__x86_64__)
 #    include <immintrin.h>
 #endif
@@ -97,6 +101,17 @@ void pin(int cpu) {
 }
 
 auto cpu_model() -> std::string {
+#if defined(__APPLE__)
+    // The name the collector's sessions give the machine, so a session finds this calibration.
+    std::size_t size = 0;
+    if (sysctlbyname("machdep.cpu.brand_string", nullptr, &size, nullptr, 0) == 0 && size > 1) {
+        std::string model(size, '\0');
+        if (sysctlbyname("machdep.cpu.brand_string", model.data(), &size, nullptr, 0) == 0) {
+            model.resize(std::strlen(model.c_str()));
+            return model;
+        }
+    }
+#endif
     std::ifstream in("/proc/cpuinfo");
     std::string   line;
     while (std::getline(in, line)) {

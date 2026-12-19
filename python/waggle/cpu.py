@@ -22,11 +22,11 @@ import subprocess
 from collections import Counter
 from typing import Any
 
-from . import elf, machine
+from . import elf, machine, macho
 from .findings import zone_findings
 from .analysis import aggregate_flat, numeric_annotation
 from .session import Session
-from .symbolize import Location, Result, symbolize
+from .symbolize import Location, Result, own_lines, symbolize
 
 SCHEMA = "waggle.cpu.summary/1"
 
@@ -131,14 +131,18 @@ def _line_key(location: Location) -> tuple[str, int, str]:
 
 def hot_lines(counts: Counter[int], result: Result, top: int = 0) -> list[dict[str, Any]]:
     """Samples by source line, as a share of @p counts' samples, most first. A line inside inlined
-    code also names the function and line it was compiled into."""
+    code also names the function and line it was compiled into; ``moved`` counts the line's samples
+    taken on instructions with no line of their own (see :mod:`waggle.symbolize`)."""
     total = sum(counts.values())
     lines: Counter[tuple[str, int, str]] = Counter()
+    moved: Counter[tuple[str, int, str]] = Counter()
     into: dict[tuple[str, int, str], tuple[str, str, int]] = {}
     for address, n in counts.items():
         location = result.locations.get(address, Location(address))
         key = _line_key(location)
         lines[key] += n
+        if location.line_from:
+            moved[key] += n
         outer = location.outer
         if outer is not None and len(location.frames) > 1:
             into.setdefault(key, (outer.function, outer.file, outer.line))
@@ -147,6 +151,9 @@ def hot_lines(counts: Counter[int], result: Result, top: int = 0) -> list[dict[s
         row: dict[str, Any] = {"file": file or None, "line": line or None, "function": function, "samples": n, "samples_pct": _pct(n, total)}
         if (key := (file, line, function)) in into:
             row["inlined_into"] = {"function": into[key][0], "file": into[key][1] or None, "line": into[key][2] or None}
+        if moved[key]:
+            # Samples on instructions with no line of their own, credited to the next one's line.
+            row["moved"] = moved[key]
         rows.append(row)
     return rows[:top] if top else rows
 
@@ -551,7 +558,11 @@ def zone_asm(session: Session, name: str, line: int | None = None) -> dict[str, 
         raise SystemExit(f"{hottest.address:#x} is in no module the session recorded")
     if problem := result.problems.get(hottest.module):
         raise SystemExit(f"{hottest.module}: {problem}")
-    function = elf.function_at(hottest.module, hottest.offset)
+    if macho.is_macho(hottest.module):
+        uuid = next((m.get("build_id", "") for m in ext.get("modules", []) if m.get("path") == hottest.module), "")
+        function = macho.function_at(hottest.module, hottest.offset, uuid)
+    else:
+        function = elf.function_at(hottest.module, hottest.offset)
     if function is None:
         raise SystemExit(f"{hottest.module} has no function symbol covering {hottest.offset:#x}")
     objdump = shutil.which("objdump") or shutil.which("llvm-objdump")
@@ -579,6 +590,14 @@ def zone_asm(session: Session, name: str, line: int | None = None) -> dict[str, 
         instructions.append(
             {"address": f"{offset:#x}", "text": m.group(2).strip(), "line": source_line, "samples": n, "samples_pct": _pct(n, total)}
         )
+    # objdump reads lines from DWARF in the file, which a macOS build leaves in its object files: the
+    # symbolizer, which reads them there, gives each instruction its line instead.
+    if instructions and all(i["line"] is None for i in instructions):
+        module = next((m for m in ext.get("modules", []) if m.get("path") == hottest.module), None)
+        if module is not None:
+            found = own_lines(module, [int(i["address"], 16) for i in instructions])
+            for i in instructions:
+                i["line"] = found.get(int(i["address"], 16)) or None
     return {
         "schema": SCHEMA,
         "name": name,
@@ -610,7 +629,7 @@ def _symbols_footer(note: dict[str, Any] | None) -> list[str]:
         return []
     lines = []
     if not note.get("tool"):
-        lines.append("Addresses are unnamed: neither llvm-symbolizer nor addr2line is on the path.")
+        lines.append("Addresses are unnamed: no symbolizer (llvm-symbolizer, addr2line, or atos on macOS) is on the path.")
     for path, problem in sorted(note.get("problems", {}).items()):
         lines.append(f"Not named: {path}: {problem}")
     return [""] + lines if lines else []
@@ -629,7 +648,8 @@ def _text_summary(data: dict[str, Any], top: int) -> str:
             lines.append(f"  {m['note']}")
         lines.append("")
     if s:
-        lines += [f"{s['event']} sampled at {s['rate_hz']} Hz on {s['threads']} thread(s): {s['samples']} samples, {s['lost']} lost", ""]
+        how = "running threads suspended and sampled" if s["event"] == "suspend" else f"{s['event']} sampled"
+        lines += [f"{how} at {s['rate_hz']} Hz on {s['threads']} thread(s): {s['samples']} samples, {s['lost']} lost", ""]
     lines.append(f"{'samples %':>9}  {'samples':>8}  {'excl ms':>10}  {'calls':>8}  zone")
     for z in zones:
         excl = z.get("time_ms", {}).get("exclusive")
@@ -688,6 +708,8 @@ def _text_lines(data: dict[str, Any], top: int) -> str:
         lines.append(f"{r['samples_pct']:>9.1f}  {r['samples']:>8}  {_location(r)}  {r['function']}")
         if into := r.get("inlined_into"):
             lines.append(f"{'':>21}inlined into {into['function']}" + (f" at {_shown(into['file'])}:{into['line']}" if into.get("file") else ""))
+        if r.get("moved"):
+            lines.append(f"{'':>21}{r['moved']} of them on instructions with no line of their own, given the next line")
     calls = data.get("caller_lines", [])
     if calls:
         lines += ["", "Time in code without line information, by the line that called it:", "",
@@ -704,8 +726,11 @@ def _text_asm(data: dict[str, Any]) -> str:
     lines = [f"{data['function']}  ({_shown(data['module'])})", f"{data['samples_pct']:.1f}% of {data['name']}'s samples", ""]
     previous = None
     for i in data["instructions"]:
-        if i["line"] != previous and i["line"] is not None:
-            lines.append(f"{'':>16}line {i['line']}")
+        if i["line"] != previous:
+            # Before the listing's first line there is nothing to tell apart; after it, an
+            # instruction without a line is shown as such, not under the line before it.
+            if i["line"] is not None or previous is not None:
+                lines.append(f"{'':>16}" + (f"line {i['line']}" if i["line"] is not None else "no line of its own"))
             previous = i["line"]
         mark = ">" if data["line"] is not None and i["line"] == data["line"] else " "
         share = f"{i['samples_pct']:5.1f}%" if i["samples"] else ""

@@ -24,11 +24,11 @@ namespace sampling {
 /// Frames of a call chain kept per sample.
 inline constexpr std::size_t kMaxChain = 32;
 
-/// Where one thread was when the kernel interrupted it, and when.
+/// Where one thread was when it was sampled, and when.
 struct Sample {
-    uint64_t time_ns; ///< CLOCK_MONOTONIC, the clock steady_clock reads on Linux
+    uint64_t time_ns; ///< steady_clock's nanoseconds: CLOCK_MONOTONIC on Linux, CLOCK_UPTIME_RAW on macOS
     uint64_t ip;      ///< the user-space instruction address
-    uint32_t tid;     ///< the kernel's id for the thread
+    uint32_t tid;     ///< the kernel's id for the thread (on macOS its thread id cut to 32 bits, as thread_key() gives)
     /// The user-space call chain, from frame pointers, innermost first: the sample's own address,
     /// then each caller's return address. Empty when call chains are off.
     uint32_t                        chain_size{0};
@@ -111,13 +111,21 @@ WAGGLE_EXPORT auto machine_json() -> std::string;
 WAGGLE_EXPORT auto module_map_json() -> std::string;
 
 /**
- * @brief The sampling source's events: one perf_event sampling event per thread of the process.
+ * @brief The sampling source's sampler.
  *
  * Every thread is sampled, not only those that record zones, as time in a BLAS library runs on
- * pool threads that never open one. Threads are found in /proc/self/task when sampling starts and
- * at each @ref rescan. Each event has its own 64 KB ring, which the kernel writes as it samples and
- * @ref drain reads; the thread being sampled pays nothing. Not thread-safe: the consumer drives it
- * under its tree lock.
+ * pool threads that never open one.
+ *
+ * On Linux: one perf_event sampling event per thread. Threads are found in /proc/self/task when
+ * sampling starts and at each @ref rescan. Each event has its own 64 KB ring, which the kernel
+ * writes as it samples and @ref drain reads; the thread being sampled pays nothing.
+ *
+ * On macOS: a sampler thread at real-time priority, which at each period suspends every running
+ * thread of the process in turn, reads its registers, walks its frame pointers within its stack and
+ * resumes it, writing the sample to one ring that @ref drain reads. A sampled thread stops for a few
+ * microseconds. Threads are listed with task_threads every 100 ms and at each @ref rescan.
+ *
+ * Not thread-safe: the consumer drives it under its tree lock.
  */
 class WAGGLE_EXPORT Sampler {
   public:
@@ -129,9 +137,10 @@ class WAGGLE_EXPORT Sampler {
     Sampler(Sampler const &)            = delete;
     Sampler &operator=(Sampler const &) = delete;
 
-    /// Sample every thread of the process at @p rate_hz, hardware cycles where the machine has a
-    /// PMU and the software CPU clock where it has none, with each sample's user-space call chain
-    /// when @p callchain. False when no thread could be sampled; @ref why_not then says why.
+    /// Sample every thread of the process at @p rate_hz, with each sample's user-space call chain
+    /// when @p callchain: on Linux hardware cycles where the machine has a PMU and the software CPU
+    /// clock where it has none; on macOS each running thread by suspending it. False when no thread
+    /// could be sampled; @ref why_not then says why.
     auto start(uint64_t rate_hz, bool callchain = true) -> bool;
 
     /// Read what the rings still hold into @p sink, then close every event.
@@ -148,21 +157,23 @@ class WAGGLE_EXPORT Sampler {
     /// Read every ring into @p sink.
     void drain(Sink const &sink);
 
-    /// The event sampled: "cycles", or "cpu-clock" on a machine without hardware counters.
+    /// The event sampled: "cycles", or "cpu-clock" on a machine without hardware counters, or
+    /// "suspend" on macOS.
     [[nodiscard]] auto event() const -> std::string;
     [[nodiscard]] auto rate() const -> uint64_t { return _rate; }
     [[nodiscard]] auto callchain() const -> bool { return _callchain; }
     /// Threads sampled now.
-    [[nodiscard]] auto threads() const -> std::size_t { return _rings.size(); }
+    [[nodiscard]] auto threads() const -> std::size_t;
     /// Threads whose event could not be opened, since start.
-    [[nodiscard]] auto refused() const -> uint64_t { return _refused_count; }
-    /// Samples the kernel dropped because a ring was full, since start.
-    [[nodiscard]] auto lost() const -> uint64_t { return _lost; }
+    [[nodiscard]] auto refused() const -> uint64_t;
+    /// Samples dropped because a ring was full, since start.
+    [[nodiscard]] auto lost() const -> uint64_t;
     /// Why the last event could not be opened; empty if every one could.
     [[nodiscard]] auto why_not() const -> std::string const & { return _why_not; }
 
   private:
     struct Ring;
+    struct Thread; ///< the macOS sampler thread and the ring it writes
 
     /// Open thread @p tid's event; false, with @ref why_not set, if it cannot be.
     auto open_thread(uint32_t tid) -> bool;
@@ -179,6 +190,7 @@ class WAGGLE_EXPORT Sampler {
     uint64_t                                            _lost{0};
     std::string                                         _why_not;
     std::vector<unsigned char>                          _record; ///< one record, copied out of a ring
+    std::unique_ptr<Thread>                             _thread;
 };
 
 } // namespace sampling

@@ -173,28 +173,34 @@ Reading costs a zone what ``counters`` does, as it opens and as it closes: in us
 sampling
 ========
 
-Where each zone's CPU time goes, by instruction address, on Linux: the kernel interrupts every thread of the process about a thousand times a second, records where it was, and each sample is credited to the zone open on its thread at that moment.
+Where each zone's CPU time goes, by instruction address, on Linux and macOS: every running thread of the process is stopped about a thousand times a second, where it was is recorded, and each sample is credited to the zone open on its thread at that moment.
 
 .. code-block:: console
 
     $ WAGGLE_SOURCES=sampling WAGGLE_SAVE=run.json ./myprogram
     $ waggle cpu run.json
 
-The samples come from ``perf_event_open``: hardware cycles at ``sampling_rate`` (997 Hz) per thread, user space only, which ``kernel.perf_event_paranoid`` 2 allows; on a machine without hardware counters, as many virtual machines are, the software CPU clock instead.
+On Linux the samples come from ``perf_event_open``: hardware cycles at ``sampling_rate`` (997 Hz) per thread, user space only, which ``kernel.perf_event_paranoid`` 2 allows; on a machine without hardware counters, as many virtual machines are, the software CPU clock instead.
 Each thread's samples go into a 64 KB ring of its own, which the consumer reads as it drains; a sample is stamped with ``CLOCK_MONOTONIC``, the clock zones are on, so it lands in the right zone without the recording thread doing anything.
+
+On macOS, which has no such interface, a sampler thread inside the process does what Apple's ``sample`` tool does: at ``sampling_rate`` it takes each thread that is running, suspends it, reads its registers, walks its frame pointers within its stack, and resumes it.
+A thread blocked on a lock or waiting for work is passed over, so, as on Linux, samples follow CPU time.
+The sampler runs at real-time priority: at any other, the scheduler can preempt it while it holds a thread suspended, which then stalls for milliseconds.
+Each sample stops its thread for a few microseconds: on an Apple M4, 3 to 9 µs on average and under 15 µs for 99 in 100, which slowed busy threads by a few percent when they filled every core and by under 1% otherwise.
+Its samples go into one ring the consumer reads as it drains.
 
 What that means for the numbers:
 
 * A zone's samples are *exclusive*, as its time is: a parent's own samples exclude its children's.
 * Every thread is sampled, not only those that record zones, because time inside a BLAS library runs on pool threads that never open one.
-  Threads are found as they record and by a scan of ``/proc/self/task`` every second, so a thread that lives under a second and never records can be missed.
+  Threads are found as they record and by a scan of the process's threads every second (every 100 ms on macOS), so a thread that lives shorter than that and never records can be missed.
   A sample on a thread with no zone open is in ``(no zone)``.
 * A zone with fewer than 200 samples has a share a longer run could move; ``waggle cpu`` marks it.
   The fix is a longer run, not a faster rate.
 * Samples lost to a full ring are counted, and the status gives the count.
 
 With the source on, each thread writes a zone's opening as it happens, so the consumer knows which zones are open when it reads a sample; a zone with nothing inside then costs two events rather than one, about 33 ns rather than 20 on a Xeon 6972P.
-The sampling itself costs the program next to nothing: at 997 Hz it slowed a 4.6 ms busy loop by under 0.1%, within the run-to-run spread.
+On Linux the sampling itself costs the program next to nothing: at 997 Hz it slowed a 4.6 ms busy loop by under 0.1%, within the run-to-run spread.
 The consumer's own thread is not sampled.
 ``waggle cpu`` ranks zones by their share of the samples, each with its hottest source lines.
 ``--zone NAME --lines`` lists every line and function of one zone with samples, ``--zone NAME --asm`` the machine code of its hottest function with the samples on each instruction (``--line N`` picks the function holding line N and marks its instructions), and ``--zone NAME`` alone its samples by address.
@@ -209,10 +215,15 @@ The viewer's detail panel shows a zone's hot lines too, with its rates, efficien
          90.2      1735  src/Contract.cpp:212  pack_b
           9.7       187  src/Contract.cpp:240  pack_a
 
-The session saves raw addresses and the program's loaded files; the names are found when you look, by ``llvm-symbolizer`` when it is on the path and ``addr2line`` otherwise, so recording pays nothing for them.
+The session saves raw addresses and the program's loaded files; the names are found when you look, so recording pays nothing for them.
+On Linux they come from ``llvm-symbolizer`` when it is on the path and ``addr2line`` otherwise.
+On macOS a build leaves its line information in its object files, which the program's debug map names, not in the program: ``atos`` reads it there, and reads the system's libraries from the dyld shared cache, so it names every file but one with a dSYM beside it, which ``llvm-symbolizer`` reads when it is on the path.
+Keep the object files, or make a dSYM with ``dsymutil``, for lines.
 Build with line information (``-g``, or CMake's ``RelWithDebInfo``) for lines; without it, functions only.
 A line inside inlined code is the innermost one, where the time went, and also names the function and line it was inlined into.
-Each file is checked to be the one that ran, by its build id, or by its size and time when it was linked without one: a rebuilt file is reported, not read, as its lines would be wrong.
+An instruction the compiler gave no line of its own (line 0, such as a register copy) takes the line of the next instruction that has one, in the same function, and ``--lines`` says how many samples were moved so.
+It matters most for tight loops: a sample names the instruction about to run, which in a short loop is the loop's first nearly every time, and that is often such a copy; ``--asm`` shows the instruction as it is.
+Each file is checked to be the one that ran, by its build id (its UUID on macOS), or by its size and time when it was linked without one: a rebuilt file is reported, not read, as its lines would be wrong.
 Code with no file, the kernel's vDSO (``clock_gettime``), is named by its module alone.
 
 Time in code without line information, a BLAS library or the vDSO, says little by itself: "38% in ``mkl_blas_avx512_dgemm_kernel``".
@@ -222,7 +233,7 @@ Call chains come from frame pointers: build your code with ``-fno-omit-frame-poi
 A library built without them can make the chain skip a frame inside it, so the function named as called may be one the library called in turn; the line that called is still yours.
 ``sampling_callchain=false`` keeps only where each sample was.
 With the openmp source too, a region's zone also counts the samples of the other threads' shares of it (see openmp above).
-The source reports ``unavailable`` on macOS and Windows, and where the kernel or a container's seccomp profile refuses ``perf_event_open``, saying what to change.
+The source reports ``unavailable`` on Windows, where the kernel or a container's seccomp profile refuses ``perf_event_open``, and on macOS where the sampler thread is refused real-time priority, saying what to change.
 
 signposts
 =========

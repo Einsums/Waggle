@@ -38,7 +38,7 @@ Waggle builds and is tested on Linux, macOS and Windows; what differs is what ea
       - no
     * - ``sampling`` source
       - perf: cycles, or the CPU clock without a PMU
-      - no
+      - yes, by suspending each running thread
       - no
     * - ``waggle calibrate``
       - yes
@@ -77,6 +77,7 @@ macOS
 =====
 
 A virtual Mac, such as a CI runner, has no performance counters; the ``counters`` source says so.
+``waggle cpu`` names samples with ``atos``, which comes with Xcode's command-line tools, or ``llvm-symbolizer`` for a file with a dSYM beside it; it reads the program's files and the object files the build left, so run it where they are.
 Recording signposts from a CI runner needs ``sudo DevToolsSecurity -enable``.
 
 Windows

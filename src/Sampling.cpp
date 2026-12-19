@@ -35,6 +35,26 @@
 #    include "Process.hpp"
 #endif
 
+#if defined(__APPLE__)
+#    include <atomic>
+#    include <condition_variable>
+#    include <mach-o/dyld.h>
+#    include <mach-o/loader.h>
+#    include <mach-o/nlist.h>
+#    include <mach/mach.h>
+#    include <mach/mach_error.h>
+#    include <mach/mach_time.h>
+#    include <mach/thread_policy.h>
+#    include <mutex>
+#    include <pthread.h>
+#    include <sys/stat.h>
+#    include <sys/sysctl.h>
+#    include <thread>
+#    include <unistd.h>
+
+#    include "Detail/JsonEscape.hpp"
+#endif
+
 WAGGLE_NAMESPACE_BEGIN
 
 namespace sampling {
@@ -387,6 +407,8 @@ auto max_rate() -> uint64_t {
 
 } // namespace
 
+struct Sampler::Thread {};
+
 struct Sampler::Ring {
     int         fd{-1};
     void       *base{MAP_FAILED};
@@ -561,6 +583,524 @@ auto Sampler::event() const -> std::string {
     return _hardware ? "cycles" : "cpu-clock";
 }
 
+auto Sampler::threads() const -> std::size_t {
+    return _rings.size();
+}
+
+auto Sampler::refused() const -> uint64_t {
+    return _refused_count;
+}
+
+auto Sampler::lost() const -> uint64_t {
+    return _lost;
+}
+
+#elif defined(__APPLE__)
+
+namespace {
+
+/// Set in a dylib's header when dyld loaded it from the shared cache (mach-o/loader.h's
+/// MH_DYLIB_IN_CACHE, which older SDKs lack).
+constexpr uint32_t kDylibInCache = 0x8000'0000;
+
+/// N_OSO, a debug-map entry naming an object file whose DWARF the linker left behind.
+constexpr uint8_t kStabObjectFile = 0x66;
+
+struct Module {
+    std::string                                  path;
+    std::string                                  uuid;     ///< LC_UUID in hexadecimal, empty if none
+    uintptr_t                                    slide{0}; ///< runtime address less file address
+    uintptr_t                                    header{0};
+    bool                                         shared_cache{false};
+    bool                                         debug_map{false}; ///< has N_OSO entries
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+};
+
+/// Whether an image's symbol table, as mapped, holds a debug map. Read from
+/// memory: __LINKEDIT is mapped, so no file is opened and a universal file needs no slice picked.
+auto has_debug_map(uintptr_t slide, symtab_command const &symtab, segment_command_64 const &linkedit) -> bool {
+    auto const base    = static_cast<uintptr_t>(linkedit.vmaddr) + slide - static_cast<uintptr_t>(linkedit.fileoff);
+    auto const symbols = reinterpret_cast<nlist_64 const *>(base + symtab.symoff);
+    for (uint32_t i = 0; i < symtab.nsyms; ++i) {
+        if (symbols[i].n_type == kStabObjectFile) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The images dyld has loaded now, with their executable segments.
+auto loaded_modules(bool want_debug_map) -> std::vector<Module> {
+    std::vector<Module> modules;
+    uint32_t const      count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        auto const *header = reinterpret_cast<mach_header_64 const *>(_dyld_get_image_header(i));
+        char const *name   = _dyld_get_image_name(i);
+        if (header == nullptr || name == nullptr || header->magic != MH_MAGIC_64) {
+            continue;
+        }
+        Module                    module{.path         = name,
+                                         .slide        = static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(i)),
+                                         .header       = reinterpret_cast<uintptr_t>(header),
+                                         .shared_cache = (header->flags & kDylibInCache) != 0};
+        symtab_command const     *symtab   = nullptr;
+        segment_command_64 const *linkedit = nullptr;
+        auto const               *command  = reinterpret_cast<load_command const *>(header + 1);
+        for (uint32_t c = 0; c < header->ncmds; ++c) {
+            if (command->cmd == LC_SEGMENT_64) {
+                auto const *segment = reinterpret_cast<segment_command_64 const *>(command);
+                if ((segment->initprot & VM_PROT_EXECUTE) != 0 && segment->vmsize > 0) {
+                    auto const start = static_cast<uintptr_t>(segment->vmaddr) + module.slide;
+                    module.ranges.emplace_back(start, start + segment->vmsize);
+                }
+                if (std::strncmp(segment->segname, SEG_LINKEDIT, sizeof(segment->segname)) == 0) {
+                    linkedit = segment;
+                }
+            } else if (command->cmd == LC_UUID) {
+                for (uint8_t const byte : reinterpret_cast<uuid_command const *>(command)->uuid) {
+                    module.uuid += fmt::format("{:02x}", byte);
+                }
+            } else if (command->cmd == LC_SYMTAB) {
+                symtab = reinterpret_cast<symtab_command const *>(command);
+            }
+            command = reinterpret_cast<load_command const *>(reinterpret_cast<char const *>(command) + command->cmdsize);
+        }
+        // The shared cache's images keep no debug map; their symbol tables are the cache's.
+        if (want_debug_map && !module.shared_cache && symtab != nullptr && linkedit != nullptr) {
+            module.debug_map = has_debug_map(module.slide, *symtab, *linkedit);
+        }
+        if (!module.ranges.empty()) {
+            modules.push_back(std::move(module));
+        }
+    }
+    return modules;
+}
+
+/// Whether @p path has a dSYM bundle beside it, where llvm-symbolizer and atos look for one.
+auto has_dsym(std::string const &path) -> bool {
+    struct stat st{};
+    return stat((path + ".dSYM").c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+auto sysctl_string(char const *name) -> std::string {
+    std::size_t size = 0;
+    if (sysctlbyname(name, nullptr, &size, nullptr, 0) != 0 || size == 0) {
+        return {};
+    }
+    std::string value(size, '\0');
+    if (sysctlbyname(name, value.data(), &size, nullptr, 0) != 0) {
+        return {};
+    }
+    value.resize(std::strlen(value.c_str()));
+    return value;
+}
+
+} // namespace
+
+void CodeIndex::list_modules() {
+    _ranges.clear();
+    for (auto const &module : loaded_modules(true)) {
+        // Line information is in a dSYM, or in the object files the debug map names.
+        bool const lines = !module.shared_cache && (module.debug_map || has_dsym(module.path));
+        for (auto const &[start, end] : module.ranges) {
+            _ranges.push_back({.start = start, .end = end, .lines = lines});
+        }
+    }
+    std::ranges::sort(_ranges, {}, &Range::start);
+    _listed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+auto CodeIndex::has_lines(uint64_t address) -> bool {
+    auto const find = [&] {
+        auto it = std::ranges::upper_bound(_ranges, address, {}, &Range::start);
+        return it == _ranges.begin() || address >= std::prev(it)->end ? nullptr : &*std::prev(it);
+    };
+    Range const *range = find();
+    if (range == nullptr) {
+        // A library loaded since the modules were listed: list them again, at most once a second.
+        auto const now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (_listed_ns == 0 || now - _listed_ns >= 1'000'000'000) {
+            list_modules();
+            range = find();
+        }
+    }
+    return range != nullptr && range->lines;
+}
+
+auto module_map_json() -> std::string {
+    // As on Linux, with the Mach-O UUID for the build id; "image" is where the image's header is
+    // mapped, which atos needs (less the slide) to read an image in the dyld shared cache, whose
+    // file on disk, if any, is not what ran.
+    std::string out = "[";
+    for (auto const &module : loaded_modules(false)) {
+        out += fmt::format(R"({}{{"path": "{}", "build_id": "{}", "size": 0, "mtime_ns": 0, "base": "0x{:x}", "image": "0x{:x}", )"
+                           R"("shared_cache": {}, "ranges": [)",
+                           out.size() > 1 ? ", " : "", detail::json_escape(module.path), module.uuid, module.slide, module.header,
+                           module.shared_cache ? "true" : "false");
+        for (std::size_t i = 0; i < module.ranges.size(); ++i) {
+            out += fmt::format(R"({}["0x{:x}", "0x{:x}"])", i > 0 ? ", " : "", module.ranges[i].first, module.ranges[i].second);
+        }
+        out += "]}";
+    }
+    return out + "]";
+}
+
+auto machine_json() -> std::string {
+    std::string model     = sysctl_string("machdep.cpu.brand_string");
+    char        host[256] = {}; // NOLINT(modernize-avoid-c-arrays)
+    gethostname(host, sizeof(host) - 1);
+    return fmt::format(R"({{"host": "{}", "cpu": "{}", "sockets": 1, "cpus": {}}})", detail::json_escape(host),
+                       detail::json_escape(model.empty() ? "unknown" : model), sysconf(_SC_NPROCESSORS_CONF));
+}
+
+struct Sampler::Ring {};
+
+namespace {
+
+/// Samples the ring between the sampler thread and @ref Sampler::drain holds: at the default rate,
+/// 64 threads fill it in about 130 ms, and the consumer drains every 10 ms or sooner.
+constexpr std::size_t kSlots = 8192;
+
+/// How often the sampler lists the process's threads, besides at each rescan.
+constexpr auto kListEvery = std::chrono::milliseconds(100);
+
+/// User-space addresses on macOS stop below 2^47; the bits above hold a return address's pointer
+/// authentication code in arm64e code, which system libraries are even in an arm64 process.
+constexpr uint64_t kAddressMask = 0x0000'7fff'ffff'ffffULL;
+
+/// One thread to sample: its port, which keeps the thread's name valid until the next listing even
+/// if it ends, its id, and its stack, which bounds the frame walk.
+struct Target {
+    thread_act_t port{MACH_PORT_NULL};
+    uint32_t     tid{0};
+    uint64_t     stack_low{0};
+    uint64_t     stack_high{0};
+};
+
+auto mach_ticks_for(std::chrono::nanoseconds ns) -> uint64_t {
+    static mach_timebase_info_data_t const base = [] {
+        mach_timebase_info_data_t b{};
+        mach_timebase_info(&b);
+        return b;
+    }();
+    return static_cast<uint64_t>(ns.count()) * base.denom / base.numer;
+}
+
+/// Whether @p port's thread is on a CPU or waiting for one: a blocked thread is passed over, as
+/// Linux's CPU-time events pass it over.
+auto is_running(thread_act_t port) -> bool {
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t   count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(port, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) {
+        return false;
+    }
+    return info.run_state == TH_STATE_RUNNING && (info.flags & TH_FLAGS_IDLE) == 0;
+}
+
+/// Where the thread @p port is stopped, written to @p sample: the instruction address and, when
+/// @p callchain, the return addresses of the frames whose frame pointers lie within its stack. Runs
+/// while the thread is suspended, so it reads only that stack and allocates and locks nothing.
+auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
+#    if defined(__arm64__)
+    arm_thread_state64_t   state{};
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(target.port, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state), &count) != KERN_SUCCESS) {
+        return false;
+    }
+    uint64_t const pc = arm_thread_state64_get_pc(state) & kAddressMask;
+    uint64_t       fp = arm_thread_state64_get_fp(state);
+#    elif defined(__x86_64__)
+    x86_thread_state64_t   state{};
+    mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
+    if (thread_get_state(target.port, x86_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state), &count) != KERN_SUCCESS) {
+        return false;
+    }
+    uint64_t const pc = state.__rip;
+    uint64_t       fp = state.__rbp;
+#    else
+#        error "the macOS sampler knows arm64 and x86_64 registers"
+#    endif
+    sample.ip         = pc;
+    sample.chain_size = 0;
+    if (!callchain) {
+        return true;
+    }
+    sample.chain[sample.chain_size++] = pc;
+    // Each frame holds the caller's frame pointer, then the return address; frames go up the stack.
+    while (sample.chain_size < kMaxChain && fp >= target.stack_low && fp + 16 <= target.stack_high && (fp & 7) == 0) {
+        auto const    *frame = reinterpret_cast<uint64_t const *>(fp);
+        uint64_t const next  = frame[0];
+        uint64_t const ret   = frame[1] & kAddressMask;
+        if (ret == 0) {
+            break;
+        }
+        sample.chain[sample.chain_size++] = ret;
+        if (next <= fp) {
+            break;
+        }
+        fp = next;
+    }
+    return true;
+}
+
+} // namespace
+
+struct Sampler::Thread {
+    uint64_t period_ticks{0}; ///< mach_absolute_time ticks between passes
+    bool     callchain{true};
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> list_now{false};
+    /// True from before a sample's time is read until the sample is in the ring: @ref drain waits it
+    /// out, so a sample taken before a pass began is never read after the pass.
+    std::atomic<bool>     busy{false};
+    std::atomic<uint64_t> lost{0};
+    std::atomic<uint64_t> threads{0};
+
+    /// Read by the sampler only when it lists threads, never while one is suspended.
+    std::mutex                   excluded_mutex;
+    std::unordered_set<uint32_t> excluded;
+    std::string                  why_not; ///< the sampler's last refusal, under excluded_mutex
+
+    std::unique_ptr<Sample[]> slots{new Sample[kSlots]};
+    std::atomic<uint64_t>     head{0}; ///< written by the sampler
+    std::atomic<uint64_t>     tail{0}; ///< written by drain
+
+    /// Whether the thread got real-time priority, once it has tried; told through started.
+    std::mutex              started_mutex;
+    std::condition_variable started_cv;
+    bool                    started{false};
+    std::string             start_error;
+
+    std::thread thread;
+
+    void run();
+    void list(std::vector<Target> &targets, thread_act_t self);
+    auto real_time() const -> kern_return_t;
+};
+
+auto Sampler::Thread::real_time() const -> kern_return_t {
+    // Real time, or the scheduler preempts the sampler while it holds a thread suspended, and that
+    // thread then stalls for milliseconds: a pass gets a fifth of the period, within half of it.
+    thread_time_constraint_policy_data_t policy{.period      = static_cast<uint32_t>(period_ticks),
+                                                .computation = static_cast<uint32_t>(period_ticks / 5),
+                                                .constraint  = static_cast<uint32_t>(period_ticks / 2),
+                                                .preemptible = 1};
+    thread_act_t const                   self = mach_thread_self();
+    kern_return_t const kr = thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                                               THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    mach_port_deallocate(mach_task_self(), self);
+    return kr;
+}
+
+void Sampler::Thread::list(std::vector<Target> &targets, thread_act_t self) {
+    for (auto const &target : targets) {
+        mach_port_deallocate(mach_task_self(), target.port);
+    }
+    targets.clear();
+    thread_act_array_t     ports = nullptr;
+    mach_msg_type_number_t count = 0;
+    if (kern_return_t const kr = task_threads(mach_task_self(), &ports, &count); kr != KERN_SUCCESS) {
+        std::scoped_lock const lock(excluded_mutex);
+        why_not = fmt::format("task_threads failed: {}", mach_error_string(kr));
+        return;
+    }
+    std::scoped_lock const lock(excluded_mutex);
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        thread_identifier_info_data_t id{};
+        mach_msg_type_number_t        id_count = THREAD_IDENTIFIER_INFO_COUNT;
+        bool const known = thread_info(ports[i], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&id), &id_count) == KERN_SUCCESS;
+        auto const tid   = static_cast<uint32_t>(id.thread_id);
+        if (ports[i] == self || !known || excluded.contains(tid)) {
+            mach_port_deallocate(mach_task_self(), ports[i]);
+            continue;
+        }
+        Target target{.port = ports[i], .tid = tid};
+        if (pthread_t const thread = pthread_from_mach_thread_np(ports[i]); thread != nullptr) {
+            target.stack_high = reinterpret_cast<uint64_t>(pthread_get_stackaddr_np(thread));
+            target.stack_low  = target.stack_high - pthread_get_stacksize_np(thread);
+        }
+        targets.push_back(target);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(ports), count * sizeof(thread_act_t));
+    threads.store(targets.size(), std::memory_order_relaxed);
+}
+
+void Sampler::Thread::run() {
+    kern_return_t const kr = real_time();
+    {
+        std::scoped_lock const lock(started_mutex);
+        if (kr != KERN_SUCCESS) {
+            start_error = fmt::format("the sampler thread could not run at real-time priority ({}), and at any other a sampled "
+                                      "thread can stall for milliseconds",
+                                      mach_error_string(kr));
+        }
+        started = true;
+    }
+    started_cv.notify_all();
+    if (kr != KERN_SUCCESS) {
+        return;
+    }
+
+    thread_act_t const  self = mach_thread_self();
+    std::vector<Target> targets;
+    auto                listed = std::chrono::steady_clock::time_point{};
+    uint64_t            next   = mach_absolute_time();
+    while (!stop.load(std::memory_order_relaxed)) {
+        // Listing allocates and locks, so it happens here, with no thread suspended.
+        if (auto const now = std::chrono::steady_clock::now(); list_now.exchange(false) || now - listed >= kListEvery) {
+            list(targets, self);
+            listed = now;
+        }
+        for (auto const &target : targets) {
+            if (!is_running(target.port)) {
+                continue;
+            }
+            uint64_t const at = head.load(std::memory_order_relaxed);
+            if (at - tail.load(std::memory_order_acquire) >= kSlots) {
+                lost.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            busy.store(true, std::memory_order_seq_cst);
+            if (thread_suspend(target.port) != KERN_SUCCESS) {
+                busy.store(false, std::memory_order_release);
+                continue; // ended since the listing
+            }
+            // Nothing between suspend and resume may allocate, lock or log: the thread may hold
+            // the lock it would take.
+            Sample &sample = slots[at % kSlots];
+            sample.time_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            sample.tid    = target.tid;
+            bool const ok = read_thread(target, callchain, sample);
+            thread_resume(target.port);
+            if (ok) {
+                head.store(at + 1, std::memory_order_release);
+            }
+            busy.store(false, std::memory_order_release);
+        }
+        // A pass that overran its period starts the next at once, without catching up.
+        next += period_ticks;
+        if (uint64_t const now = mach_absolute_time(); next < now) {
+            next = now;
+        }
+        mach_wait_until(next);
+    }
+    for (auto const &target : targets) {
+        mach_port_deallocate(mach_task_self(), target.port);
+    }
+    mach_port_deallocate(mach_task_self(), self);
+}
+
+Sampler::Sampler() = default;
+
+Sampler::~Sampler() {
+    if (_thread != nullptr) {
+        _thread->stop.store(true, std::memory_order_relaxed);
+        _thread->thread.join();
+    }
+}
+
+auto Sampler::start(uint64_t rate_hz, bool callchain) -> bool {
+    _thread.reset();
+    _why_not.clear();
+    _rate      = rate_hz;
+    _callchain = callchain;
+    _running   = false;
+    if (rate_hz == 0) {
+        _why_not = "sampling_rate must be at least 1";
+        return false;
+    }
+    if (rate_hz > 10000) {
+        _why_not = fmt::format("sampling_rate {} is above 10000, the most the macOS sampler takes", rate_hz);
+        return false;
+    }
+    auto thread          = std::make_unique<Thread>();
+    thread->period_ticks = mach_ticks_for(std::chrono::nanoseconds(1'000'000'000 / rate_hz));
+    thread->callchain    = callchain;
+    thread->excluded     = _excluded;
+    Thread *raw          = thread.get();
+    thread->thread       = std::thread([raw] { raw->run(); });
+    {
+        std::unique_lock lock(raw->started_mutex);
+        raw->started_cv.wait(lock, [raw] { return raw->started; });
+        if (!raw->start_error.empty()) {
+            _why_not = raw->start_error;
+            lock.unlock();
+            raw->thread.join();
+            return false;
+        }
+    }
+    _thread  = std::move(thread);
+    _running = true;
+    return true;
+}
+
+void Sampler::stop(Sink const &sink) {
+    if (_thread != nullptr) {
+        _thread->stop.store(true, std::memory_order_relaxed);
+        _thread->thread.join();
+        drain(sink);
+        _thread.reset();
+    }
+    _running = false;
+}
+
+void Sampler::exclude(uint32_t tid) {
+    _excluded.insert(tid);
+    if (_thread != nullptr) {
+        {
+            std::scoped_lock const lock(_thread->excluded_mutex);
+            _thread->excluded.insert(tid);
+        }
+        _thread->list_now.store(true, std::memory_order_relaxed);
+    }
+}
+
+void Sampler::rescan(Sink const &sink) {
+    if (_thread != nullptr) {
+        _thread->list_now.store(true, std::memory_order_relaxed);
+        drain(sink);
+    }
+}
+
+void Sampler::drain(Sink const &sink) {
+    if (_thread == nullptr) {
+        return;
+    }
+    Thread &thread = *_thread;
+    // A visit lasts microseconds, at real-time priority: wait for one under way to land.
+    while (thread.busy.load(std::memory_order_seq_cst)) {
+        std::this_thread::yield();
+    }
+    uint64_t const head = thread.head.load(std::memory_order_acquire);
+    uint64_t       tail = thread.tail.load(std::memory_order_relaxed);
+    for (; tail < head; ++tail) {
+        sink(thread.slots[tail % kSlots]);
+    }
+    thread.tail.store(tail, std::memory_order_release);
+    std::scoped_lock const lock(thread.excluded_mutex);
+    if (!thread.why_not.empty()) {
+        _why_not = thread.why_not;
+    }
+}
+
+auto Sampler::event() const -> std::string {
+    return "suspend";
+}
+
+auto Sampler::threads() const -> std::size_t {
+    return _thread != nullptr ? _thread->threads.load(std::memory_order_relaxed) : 0;
+}
+
+auto Sampler::refused() const -> uint64_t {
+    return 0; // a thread that cannot be suspended has ended
+}
+
+auto Sampler::lost() const -> uint64_t {
+    return _thread != nullptr ? _thread->lost.load(std::memory_order_relaxed) : 0;
+}
+
 #else
 
 auto CodeIndex::has_lines(uint64_t /*address*/) -> bool {
@@ -579,6 +1119,7 @@ auto machine_json() -> std::string {
 }
 
 struct Sampler::Ring {};
+struct Sampler::Thread {};
 
 Sampler::Sampler() = default;
 
@@ -587,7 +1128,7 @@ Sampler::~Sampler() = default;
 auto Sampler::start(uint64_t rate_hz, bool callchain) -> bool {
     _rate      = rate_hz;
     _callchain = callchain;
-    _why_not   = "sampling uses Linux perf_event, which this platform does not have";
+    _why_not   = "sampling is built for Linux and macOS only";
     return false;
 }
 
@@ -607,6 +1148,18 @@ void Sampler::drain(Sink const & /*sink*/) {
 
 auto Sampler::event() const -> std::string {
     return "none";
+}
+
+auto Sampler::threads() const -> std::size_t {
+    return 0;
+}
+
+auto Sampler::refused() const -> uint64_t {
+    return 0;
+}
+
+auto Sampler::lost() const -> uint64_t {
+    return 0;
 }
 
 #endif

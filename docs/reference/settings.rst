@@ -72,7 +72,7 @@ Every setting by name (as ``waggle_config_set``, ``waggle.configure`` and ``wagg
     * - ``sampling_rate``
       - ``WAGGLE_SAMPLING_RATE``
       - ``997``
-      - Samples per second per thread, for the ``sampling`` source; at most ``kernel.perf_event_max_sample_rate``.
+      - Samples per second per thread, for the ``sampling`` source; at most ``kernel.perf_event_max_sample_rate`` on Linux and 10000 on macOS.
     * - ``roofline_precision``
       - ``WAGGLE_ROOFLINE_PRECISION``
       - ``fp64``
