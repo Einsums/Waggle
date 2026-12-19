@@ -250,13 +250,15 @@ def parse_gnu_output(text: str) -> dict[int, tuple[Frame, ...]]:
     return out
 
 
+_HEX = re.compile(r"^0x[0-9a-fA-F]+$")
 _ATOS_FRAME = re.compile(r"^(?P<function>.+?) \(in (?P<image>[^)]*)\)(?: \((?P<file>.+):(?P<line>\d+)\)| \+ \d+)?$")
 
 
 def parse_atos_output(text: str, addresses: list[int]) -> dict[int, tuple[Frame, ...]]:
     """``atos -i`` output for @p addresses, in their order: for each, a line per frame, innermost
     first, ``function (in image) (file:line)``, or ``function (in image) + offset`` where it knows no
-    line, then a blank line. An address it cannot name prints as itself: no frames."""
+    line, then a blank line. An address it cannot name prints as itself: no frames; one in an image
+    whose symbols it lacks prints as an address ``(in image) + offset``: a frame with no name."""
     groups = [g.splitlines() for g in re.split(r"\n\s*\n", text.strip("\n")) if g.strip()]
     out: dict[int, tuple[Frame, ...]] = {}
     if len(groups) != len(addresses):
@@ -268,7 +270,10 @@ def parse_atos_output(text: str, addresses: list[int]) -> dict[int, tuple[Frame,
             if m is None:
                 continue
             number = int(m["line"]) if m["line"] else 0
-            frames.append(Frame(short_name(m["function"]), m["file"] if number else "", number))
+            # Code whose symbols the shared cache does not keep (a framework's private functions)
+            # is named by atos with its own reckoning of the address: no name.
+            name = "" if _HEX.match(m["function"]) else short_name(m["function"])
+            frames.append(Frame(name, m["file"] if number else "", number))
         out[address] = tuple(frames)
     return out
 

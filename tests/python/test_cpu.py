@@ -292,15 +292,20 @@ int ns::hot<int>(std::__1::vector<int> const&) (in prog) (/src/i.cpp:0)
 
 os_unfair_lock_lock (in libsystem_platform.dylib) + 20
 
+0x00000001a3ff0ea0 (in libBLAS.dylib) + 172
+
 """
 
 
 def test_atos_output_gives_each_address_its_frames_innermost_first():
-    frames = parse_atos_output(ATOS_OUTPUT, [0x100, 0x104, 0x10, 0x200])
+    frames = parse_atos_output(ATOS_OUTPUT, [0x100, 0x104, 0x10, 0x200, 0x300])
     assert frames[0x100] == (Frame("std::__1::vector<int>::begin", "/inc/c++/v1/vector.h", 354), Frame("ns::hot<int>", "/src/i.cpp", 4))
     assert frames[0x104] == (Frame("ns::hot<int>", "", 0),)
     assert frames[0x10] == ()
     assert frames[0x200] == (Frame("os_unfair_lock_lock", "", 0),)
+    # A shared-cache function atos has no symbol for: named by its address, which is no name.
+    assert frames[0x300] == (Frame("", "", 0),)
+    assert Location(0x300, "/usr/lib/libBLAS.dylib", 0x1A3FF0EA0, frames[0x300]).function == "libBLAS.dylib+0x1a3ff0ea0"
     # One group per address, or none named: a misaligned answer would name addresses wrongly.
     assert parse_atos_output(ATOS_OUTPUT, [0x100, 0x104]) == {}
 
