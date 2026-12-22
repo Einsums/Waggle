@@ -80,6 +80,9 @@ class StreamState:
             # Likewise a source's state: the runtime it instruments may start after the meta.
             if self.meta is not None and isinstance(msg.get("sources"), list):
                 self.meta.sources = [s for s in msg["sources"] if isinstance(s, dict)]
+            # And the machine's state, which the run goes on through.
+            if self.meta is not None and isinstance(msg.get("conditions"), dict):
+                self.meta.conditions = dict(msg["conditions"])
         elif kind == "timeline":
             self.timeline = parse_timeline(msg)
         elif kind == "devices":

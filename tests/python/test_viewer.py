@@ -304,6 +304,32 @@ def test_meta_says_why_a_requested_source_records_nothing():
     assert parse_meta(meta_to_dict(state.meta)) == state.meta
 
 
+def test_a_session_file_says_why_a_requested_source_recorded_nothing():
+    record = server_export()
+    record["meta"] = dict(META) | {"sources": [{"name": "numa", "state": "unavailable", "detail": "needs Linux"}]}
+    assert session_from_dict(record, "s1").meta.source_problems() == ["Source numa is unavailable: needs Linux"]
+
+
+def test_conditions_follow_the_stream_and_survive_a_save(tmp_path):
+    start = {"power": {"start": "ac", "end": "ac", "changes": []}, "other_cpu": None}
+    later = {"power": {"start": "ac", "end": "battery", "changes": [[12.0, "battery"]]}, "other_cpu": 1.5}
+    state = StreamState()
+    state.apply(dict(META) | {"conditions": start})
+    assert state.meta.conditions == start
+    state.apply(snapshot_msg() | {"conditions": later})
+    assert state.meta.conditions == later
+    # A server that sends none with its snapshots leaves what the meta said.
+    state.apply(snapshot_msg())
+    assert state.meta.conditions == later
+
+    path = tmp_path / "s.json"
+    write_session_file(path, [Session("s1", "run", meta=state.meta, snapshot=state.snapshot)])
+    [record] = read_session_file(path)
+    assert session_from_dict(record, "s1").meta.conditions == later
+    # A session from before conditions were recorded says nothing, rather than an empty object.
+    assert "conditions" not in meta_to_dict(parse_meta(dict(META)))
+
+
 def test_a_handler_registered_after_connecting_reaches_the_viewer():
     # ComputeGraph registers get_compute_graphs on its first graph, often after the viewer
     # connected; the meta message is sent once, so snapshots repeat the list.

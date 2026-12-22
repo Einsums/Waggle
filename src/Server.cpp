@@ -539,6 +539,7 @@ void Server::send_snapshot_to(socket_t fd) {
         // What a viewer can ask this program, so it shows only the panels this program can fill.
         msg += ",\"handlers\":" + methods_json(_handlers.methods());
         msg += ",\"sources\":" + sources_json();
+        msg += ",\"conditions\":" + _consumer.conditions_json();
     }
 
     msg += ",\"counters\":" + counters_json() + "}\n";
@@ -547,6 +548,7 @@ void Server::send_snapshot_to(socket_t fd) {
     msg += R"({"type":"snapshot","seq":)" + std::to_string(++_seq);
     msg += ",\"handlers\":" + methods_json(_handlers.methods());
     msg += ",\"sources\":" + sources_json();
+    msg += ",\"conditions\":" + _consumer.conditions_json();
     msg += ",\"dropped\":" + std::to_string(_consumer.dropped_count());
     msg += ",\"threads\":{";
     bool first_thread = true;
@@ -667,6 +669,7 @@ void Server::send_updates() {
     msg += R"({"type":"snapshot","seq":)" + std::to_string(++_seq);
     msg += ",\"handlers\":" + methods_json(_handlers.methods());
     msg += ",\"sources\":" + sources_json();
+    msg += ",\"conditions\":" + _consumer.conditions_json();
     msg += ",\"dropped\":" + std::to_string(_consumer.dropped_count());
     msg += ",\"threads\":{";
     bool first_thread = true;
@@ -921,6 +924,7 @@ void Server::write_session(Consumer &consumer, RequestHandlers const &handlers, 
     // more, so the file has the blocks as they are now.
     consumer.flush();
     consumer.numa_pass();
+    consumer.update_conditions();
 
     auto        lock       = consumer.lock_shared();
     auto const &thread_map = consumer.thread_data();
@@ -948,6 +952,11 @@ void Server::write_session(Consumer &consumer, RequestHandlers const &handlers, 
     json += R"(    "start_time": ")" + escape_json_str(s_start_time) + "\",\n";
     json += R"(    "executable_path": ")" + escape_json_str(executable_path()) + "\",\n";
     json += "    \"clients\": " + clients_json(handlers.clients()) + ",\n";
+    // A source that recorded nothing and a collector that switched itself off leave no other trace
+    // in the file.
+    json += "    \"sources\": " + sources_json() + ",\n";
+    json += "    \"duplicates\": " + duplicates_json(handlers.duplicates()) + ",\n";
+    json += "    \"conditions\": " + consumer.conditions_json() + ",\n";
     json += "    \"counters\": " + counters_json() + "\n";
     json += "  },\n";
 

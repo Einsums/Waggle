@@ -12,11 +12,11 @@ The live stream
 The server writes JSON lines over TCP: one object per line, each with a ``type``.
 
 ``meta``
-    Once, on connect: the process (``pid``, ``hostname``, ``executable``, ``executable_path``, ``start_time``), the libraries that called ``init`` (``clients``, each with ``name``, ``version``, ``git_commit``, ``git_branch``, ``git_dirty``, ``build_type``), collector copies switched off (``duplicates``, each with ``path`` and ``abi``), request handlers (``handlers``), sources and their states (``sources``, each with ``name``, ``state``, ``detail``), and the counters zones carry (``counters``).
+    Once, on connect: the process (``pid``, ``hostname``, ``executable``, ``executable_path``, ``start_time``), the libraries that called ``init`` (``clients``, each with ``name``, ``version``, ``git_commit``, ``git_branch``, ``git_dirty``, ``build_type``), collector copies switched off (``duplicates``, each with ``path`` and ``abi``), request handlers (``handlers``), sources and their states (``sources``, each with ``name``, ``state``, ``detail``), what the run is measured under (``conditions``, below), and the counters zones carry (``counters``).
 
 ``snapshot``
     The call tree of every thread: ``threads`` maps a thread id to its ``name`` and ``children``, each a zone with ``name``, ``call_count``, ``exclusive_ms``, ``inclusive_ms``, ``exclusive_min_ms``, ``exclusive_max_ms``, ``stddev_ms``, ``file``, ``line``, ``function``, ``annotations``, ``counters``, ``histogram``, ``memory``, ``energy`` (``nj`` and ``e_core_nj``, with the energy source) and its own ``children``.
-    Also ``seq``, ``dropped`` (events lost to full rings), and the current ``handlers`` and ``sources``, which can change after ``meta``.
+    Also ``seq``, ``dropped`` (events lost to full rings), and the current ``handlers``, ``sources`` and ``conditions``, which can change after ``meta``.
 
 ``timeline``
     Recent zones for the Gantt chart, ``events``: each with ``tid``, ``name``, ``start_ms`` and ``end_ms``; device work has ``track`` in place of ``tid``.
@@ -48,7 +48,9 @@ Each session holds:
 ``format``, ``version``
     ``"waggle-session"`` and ``1``.
 ``label``, ``meta``
-    The session's name, and the program as in the stream's ``meta`` message.
+    The session's name, and the program as in the stream's ``meta`` message, without ``handlers``.
+    ``conditions`` is what the run was measured under, from readings as it started, every 5 seconds, and as the file was written: ``power`` (``start``, ``end``: ``ac``, ``battery`` or ``unknown``; ``changes``, each ``[seconds, source]``), ``low_power_mode`` (true if it was on at any reading), ``thermal`` (``start``, ``end`` and ``worst``: ``nominal``, ``moderate``, ``heavy``, ``trapping``, ``sleeping`` or ``unknown``), ``other_cpu`` (cores every other process together kept busy, on average), ``duration_s``, ``cores`` (``logical`` and, where the machine has two kinds, ``performance`` and ``efficiency``) and ``env`` (those set of ``OMP_NUM_THREADS``, ``VECLIB_MAXIMUM_THREADS``, ``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS``; no other variable is read).
+    What the platform does not tell is ``unknown`` or null; power, thermal pressure, Low Power Mode and ``other_cpu`` are read on macOS only.
 ``seq``, ``dropped``, ``threads``
     The call trees, as in the stream's ``snapshot`` message.
 ``memory``, ``devices``

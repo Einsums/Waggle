@@ -8,6 +8,7 @@
 
 set(_waggle_unit_tests
     Annotations
+    Conditions
     Consumer
     DeviceSpans
     Domains
@@ -38,6 +39,9 @@ foreach(_name IN LISTS _waggle_unit_tests)
   # No report at exit: it would bury the test output.
   set_tests_properties(${WAGGLE_TEST_PREFIX}${_name} PROPERTIES ENVIRONMENT "WAGGLE_REPORT=false" TIMEOUT 300)
 endforeach()
+
+# Its load case measures how busy the rest of the machine is, so the other tests must not be it.
+set_property(TEST ${WAGGLE_TEST_PREFIX}Conditions PROPERTY RUN_SERIAL TRUE)
 
 # The public headers leave nothing in a file that includes them (see unit/HeaderOnly.cpp). nm reads
 # ELF and Mach-O; MSVC's objects need other tools, and MSVC builds have no nm.
@@ -299,6 +303,9 @@ target_compile_definitions(waggle_second_copy PRIVATE WAGGLE_EXPORTS)
 target_link_libraries(waggle_second_copy PRIVATE fmt::fmt Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
   target_link_libraries(waggle_second_copy PRIVATE ws2_32 psapi)
+endif()
+if(APPLE)
+  target_link_libraries(waggle_second_copy PRIVATE "-framework CoreFoundation" "-framework Foundation" "-framework IOKit" objc)
 endif()
 target_compile_options(waggle_second_copy PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>)
 set_target_properties(waggle_second_copy PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)

@@ -174,6 +174,35 @@ TEST_CASE("A session file embeds every registered section", "[profiler][server]"
     CHECK(text.find(R"("test_section": [1,2,3])", extensions) != std::string::npos);
 }
 
+// The file once left out what the live stream says about sources and switched-off collectors, so
+// nothing told its reader that a source asked for had recorded nothing.
+TEST_CASE("A session file says what its sources did and what the run was measured under", "[profiler][server]") {
+    StringTable     strings;
+    SiteTable       sites;
+    Consumer        consumer(strings, sites);
+    RequestHandlers handlers;
+    handlers.add_duplicate({.path = "/opt/lib/libwaggle.0.dylib", .abi_major = 0, .abi_minor = 1});
+
+    auto const path = std::filesystem::temp_directory_path() / "waggle_session_conditions.json";
+    std::filesystem::remove(path);
+    Server::write_session(consumer, handlers, path.string(), "conditions");
+    std::stringstream contents;
+    {
+        std::ifstream in(path);
+        contents << in.rdbuf();
+    } // closed before the remove: Windows will not delete a file that is open
+    std::filesystem::remove(path);
+    std::string const text = contents.str();
+    auto const        meta = text.substr(0, text.find(R"("seq")"));
+    CHECK(meta.find(R"("sources": [{"name":")") != std::string::npos);
+    CHECK(meta.find(R"("duplicates": [{"path":"/opt/lib/libwaggle.0.dylib","abi":"0.1"}])") != std::string::npos);
+    CHECK(meta.find(R"("conditions": {"power":{"start":)") != std::string::npos);
+    CHECK(meta.find(R"("cores":{"logical":)") != std::string::npos);
+#ifdef __APPLE__
+    CHECK(meta.find(R"("power":{"start":"unknown")") == std::string::npos);
+#endif
+}
+
 /// Reads a server's JSON Lines stream, keeping what arrived past the line it returned.
 class LineReader {
   public:
@@ -274,6 +303,9 @@ TEST_CASE("The meta message lists every client and every switched-off collector"
     CHECK(meta.find(R"("handlers":["alpha_method","zeta_method"])") != std::string::npos);
     // Copies of the collector that switched themselves off: their libraries' zones are missing.
     CHECK(meta.find(R"("duplicates":[{"path":"/opt/lib/libwaggle.0.dylib","abi":"0.1"}])") != std::string::npos);
+    CHECK(meta.find(R"("conditions":{"power":{"start":)") != std::string::npos);
+    // The run goes on through changing conditions, so each snapshot says them again.
+    CHECK(reader.next({R"("type":"snapshot")"}).find(R"("conditions":{"power":{"start":)") != std::string::npos);
     // The allocation track comes with the first update, whole.
     CHECK(reader.next({R"("type":"memory")"}).find(R"("samples":[)") != std::string::npos);
     close_client(client);

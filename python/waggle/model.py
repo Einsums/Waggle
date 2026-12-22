@@ -105,6 +105,10 @@ class ProfileMeta:
     #: Copies of the collector that switched themselves off, each a dict of path and abi: the
     #: zones of the libraries that loaded them are missing.
     duplicates: list[dict[str, str]] = field(default_factory=list)
+    #: What the run was measured under (power source, thermal pressure, how busy the rest of the
+    #: machine was, ...), as the session file's ``conditions`` object. Empty from a collector that
+    #: predates recording it.
+    conditions: dict[str, Any] = field(default_factory=dict)
 
     def source_problems(self) -> list[str]:
         """What a person should know about sources asked for that record nothing, and about
@@ -376,6 +380,7 @@ def parse_meta(data: dict[str, Any]) -> ProfileMeta:
         clients=[c for c in data.get("clients") or [] if isinstance(c, dict)],
         sources=[s for s in data.get("sources") or [] if isinstance(s, dict)],
         duplicates=[d for d in data.get("duplicates") or [] if isinstance(d, dict)],
+        conditions=dict(data["conditions"]) if isinstance(data.get("conditions"), dict) else {},
     )
 
 
@@ -467,4 +472,4 @@ def meta_to_dict(meta: ProfileMeta) -> dict[str, Any]:
         "clients": meta.clients,
         "sources": meta.sources,
         "duplicates": meta.duplicates,
-    } | ({"handlers": meta.handlers} if meta.handlers is not None else {})
+    } | ({"handlers": meta.handlers} if meta.handlers is not None else {}) | ({"conditions": meta.conditions} if meta.conditions else {})

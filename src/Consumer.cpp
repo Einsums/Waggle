@@ -668,6 +668,17 @@ auto Consumer::set_trace(std::string const &path, DomainTable const &domains) ->
     return _trace.open(path, domains);
 }
 
+void Consumer::update_conditions() {
+    std::scoped_lock const lock(_conditions_mutex);
+    _conditions.read_environment();
+    _conditions.add(read_conditions());
+}
+
+auto Consumer::conditions_json() const -> std::string {
+    std::scoped_lock const lock(_conditions_mutex);
+    return _conditions.json();
+}
+
 void Consumer::shutdown() {
     if (!_running.exchange(false, std::memory_order_acq_rel))
         return;            // already shut down
@@ -793,6 +804,8 @@ void Consumer::consumer_loop() {
         _sampler.exclude(static_cast<uint32_t>(_consumer_tid));
     }
     auto last_tick = std::chrono::steady_clock::now();
+    // Overdue from the start, so the first look takes the first reading.
+    auto last_conditions = last_tick - kConditionsInterval;
     // The nap doubles, up to kMaxNap, each time a look finds nothing, and resets to kMinNap when one
     // finds events, so an idle process is not woken a thousand times a second. A ring passing half
     // full, flush() and shutdown() wake it early. The cap stays well under the 50 ms some callers
@@ -817,6 +830,12 @@ void Consumer::consumer_loop() {
             // The numa source's pass, as often: placement moves slowly, and a pass costs a read of
             // every thread's stat and of the process's smaps.
             numa_pass();
+        }
+        if (now - last_conditions >= kConditionsInterval) {
+            // Read under the lock, so readings go in in the order they were taken.
+            std::scoped_lock const lock(_conditions_mutex);
+            _conditions.add(read_conditions());
+            last_conditions = now;
         }
         // Nap until notified (by a filling ring, flush() or shutdown()) or the nap ends.
         std::unique_lock lock(_wake_mutex);

@@ -30,6 +30,7 @@ find_package(Threads REQUIRED)
 add_library(
   waggle SHARED
   src/Abi.cpp
+  src/Conditions.cpp
   src/Consumer.cpp
   src/CounterBackend.cpp
   src/Diagnostics.cpp
@@ -64,6 +65,11 @@ target_compile_definitions(waggle PRIVATE WAGGLE_EXPORTS)
 target_link_libraries(waggle PUBLIC fmt::fmt PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
   target_link_libraries(waggle PRIVATE ws2_32 psapi)
+endif()
+if(APPLE)
+  # For src/Conditions.cpp: the power source (IOKit) and Low Power Mode (Foundation). All are part of
+  # every macOS.
+  target_link_libraries(waggle PRIVATE "-framework CoreFoundation" "-framework Foundation" "-framework IOKit" objc)
 endif()
 set_target_properties(
   waggle

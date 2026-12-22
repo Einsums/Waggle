@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "Conditions.hpp"
 #include "CounterBackend.hpp"
 #include "Detail/InsertionOrderedMap.hpp"
 #include "Event.hpp"
@@ -321,6 +322,15 @@ class WAGGLE_EXPORT Consumer {
     /// file could not be written, or empty. Safe while the consumer runs.
     auto set_trace(std::string const &path, DomainTable const &domains) -> std::string;
 
+    /// Take a reading of the machine's state and of the thread-count variables now, as the session
+    /// file does before it is written. The consumer takes one as it starts and then every
+    /// kConditionsInterval. For the program's threads, not the consumer's (see RunConditions).
+    void update_conditions();
+    /// What the run has been measured under so far: the session file's ``conditions`` object. Safe
+    /// from any thread.
+    [[nodiscard]] auto                    conditions_json() const -> std::string;
+    static constexpr std::chrono::seconds kConditionsInterval{5};
+
     /// Set a human-readable name for a thread.
     void set_thread_name(uint32_t thread_id, std::string name);
 
@@ -466,6 +476,11 @@ class WAGGLE_EXPORT Consumer {
     std::thread             _thread;
     std::mutex              _wake_mutex;
     std::condition_variable _wake_cv;
+
+    /// What the run is measured under. A mutex of its own: a reading asks the system, and must not
+    /// hold up the tree.
+    mutable std::mutex _conditions_mutex;
+    RunConditions      _conditions;
 
     // Zones whose Pop was among the dropped events (see unwind_stale_frames).
     std::atomic<uint64_t> _unmatched_zones{0};
