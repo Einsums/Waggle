@@ -221,6 +221,11 @@ On macOS a build leaves its line information in its object files, which the prog
 Keep the object files, or make a dSYM with ``dsymutil``, for lines.
 Build with line information (``-g``, or CMake's ``RelWithDebInfo``) for lines; without it, functions only.
 A line inside inlined code is the innermost one, where the time went, and also names the function and line it was inlined into.
+The functions after the lines are counted the other way, by the *outer* function that holds the code, so a function's time is one row however many heap or iterator helpers were inlined into it.
+Under each are the calls inlined straight into it, up to three with at least 1% of the zone's samples, each by the file and line of the call: a lambda has only the compiler's name (``$_5``), and the line says which it is.
+``--by inner`` counts the functions by the innermost inlined one instead, which shows what the helpers cost across all their callers.
+A function that was not inlined has its own row, a library's included.
+In JSON, ``outer_functions`` has the first grouping, with every inlined call, and ``hot_functions`` the second.
 An instruction the compiler gave no line of its own (line 0, such as a register copy) takes the line of the next instruction that has one, in the same function, and ``--lines`` says how many samples were moved so.
 It matters most for tight loops: a sample names the instruction about to run, which in a short loop is the loop's first nearly every time, and that is often such a copy; ``--asm`` shows the instruction as it is.
 Each file is checked to be the one that ran, by its build id (its UUID on macOS), or by its size and time when it was linked without one: a rebuilt file is reported, not read, as its lines would be wrong.

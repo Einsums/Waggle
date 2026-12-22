@@ -187,6 +187,49 @@ def test_hot_lines_name_the_innermost_line_and_what_it_was_inlined_into():
     ]
 
 
+def outer_case() -> tuple[Counter[int], Result]:
+    """A planner whose time is in helpers inlined into it, a lambda's among them, and in its own code."""
+    plan = "/src/plan.cpp"
+    frames = {
+        # A heap helper two deep in a lambda inlined at line 696, and the lambda's own code there.
+        0x10: (Frame("std::sift", "/inc/heap.h", 9), Frame("plan::$_5", plan, 540), Frame("plan", plan, 696)),
+        0x20: (Frame("plan::$_5", plan, 566), Frame("plan", plan, 696)),
+        0x30: (Frame("std::max", "/inc/max.h", 30), Frame("plan", plan, 700)),
+        0x40: (Frame("plan", plan, 710),),
+        0x50: (Frame("std::sift", "/inc/heap.h", 9), Frame("simulate", plan, 207)),
+        0x60: (Frame("", "", 0),),
+    }
+    counts = Counter({0x10: 300, 0x20: 100, 0x30: 5, 0x40: 95, 0x50: 490, 0x60: 10})
+    return counts, Result(locations={a: Location(a, "/bin/prog", a, f) for a, f in frames.items()})
+
+
+def test_outer_functions_hold_what_was_inlined_into_them_split_by_the_call():
+    counts, result = outer_case()
+    plan, simulate, unnamed = cpu.outer_functions(counts, result)
+    assert (plan["function"], plan["samples"], plan["samples_pct"]) == ("plan", 500, 50.0)
+    # Split by the call straight into it, not the innermost helper; its own 95 samples are the rest.
+    assert plan["inlined"] == [
+        {"file": "/src/plan.cpp", "line": 696, "function": "plan::$_5", "samples": 400, "samples_pct": 40.0},
+        {"file": "/src/plan.cpp", "line": 700, "function": "std::max", "samples": 5, "samples_pct": 0.5},
+    ]
+    assert (simulate["function"], simulate["samples"]) == ("simulate", 490)
+    assert unnamed == {"function": "prog+0x60", "samples": 10, "samples_pct": 1.0}
+    assert len(cpu.outer_functions(counts, result, 1)) == 1
+
+
+def test_the_function_table_is_by_outer_function_unless_asked_for_inner():
+    counts, result = outer_case()
+    data = {"name": "z", "samples": 1000, "hot_lines": [], "hot_functions": cpu.hot_functions(counts, result),
+            "outer_functions": cpu.outer_functions(counts, result)}  # fmt: skip
+    outer = cpu._text_lines(data, 0).splitlines()
+    at = next(i for i, line in enumerate(outer) if line.split() == ["50.0", "500", "plan"])
+    assert outer[at + 1].split() == ["40.0%", "/src/plan.cpp:696", "plan::$_5"]
+    # A call under 1% of the zone is left to the JSON.
+    assert outer[at + 2].split() == ["49.0", "490", "simulate"]
+    inner = cpu._text_lines(data, 0, "inner")
+    assert "79.0       790  std::sift" in inner and "plan.cpp:696" not in inner
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ELF files")
 def test_a_file_changed_since_the_run_is_not_read(tmp_path):
     copy = tmp_path / "prog"
@@ -325,7 +368,7 @@ def test_hot_lines_count_the_samples_given_the_next_line():
     result = Result(locations={0x5C: Location(0x5C, "/bin/prog", 0x5C, loop, line_from=0x60), 0x60: Location(0x60, "/bin/prog", 0x60, loop)})
     [row] = cpu.hot_lines(Counter({0x5C: 90, 0x60: 10}), result)
     assert row["line"] == 357 and row["samples"] == 100 and row["moved"] == 90
-    text = cpu._text_lines({"name": "z", "samples": 100, "hot_lines": [row], "hot_functions": []}, 0)
+    text = cpu._text_lines({"name": "z", "samples": 100, "hot_lines": [row], "hot_functions": [], "outer_functions": []}, 0)
     assert "90 of them on instructions with no line of their own" in text
 
 

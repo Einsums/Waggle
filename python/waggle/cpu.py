@@ -36,6 +36,10 @@ LOW_CONFIDENCE_SAMPLES = 200
 #: Hot lines and functions the summary gives each zone.
 SUMMARY_TOP = 5
 
+#: Calls inlined into a function that the text shows under it, and the least share of the zone one needs.
+INLINED_TOP = 3
+INLINED_PCT = 1.0
+
 NO_ZONE = "(no zone)"
 
 
@@ -54,6 +58,8 @@ def add_parser(sub) -> None:
     view.add_argument("--asm", action="store_true", help="with --zone: the hottest function's machine code, samples per instruction")
     view.add_argument("--numa", action="store_true", help="every checked block's NUMA placement over time, and the findings")
     cpu.add_argument("--line", type=int, metavar="N", help="with --asm: the function holding line N, its instructions marked")
+    cpu.add_argument("--by", choices=("outer", "inner"), help="with --lines: count the functions by the one that holds the code, with "
+                     "the calls inlined into it (outer, the default), or by the innermost inlined one (inner)")  # fmt: skip
     cpu.add_argument("--no-symbols", action="store_true", help="leave addresses unnamed, which is faster")
     cpu.add_argument("--machine-file", help="the machine file to read peaks from (default: WAGGLE_MACHINE_FILE, else ~/.cache/waggle/machine.json)")
     cpu.add_argument("--top", type=int, default=20, help="rows to show (default: 20; 0 for all)")
@@ -182,6 +188,33 @@ def hot_functions(counts: Counter[int], result: Result, top: int = 0) -> list[di
         {"function": f, "samples": n, "samples_pct": _pct(n, total)}
         for f, n in sorted(functions.items(), key=lambda item: (-item[1], item[0]))
     ]
+    return rows[:top] if top else rows
+
+
+def outer_functions(counts: Counter[int], result: Result, top: int = 0) -> list[dict[str, Any]]:
+    """Samples by the function that holds the code once inlining is undone, most first. ``inlined``
+    splits a function's samples by the calls inlined straight into it, each with the file and line
+    of the call, since a compiler's name for a lambda (``$_5``) says little; the function's samples
+    beyond those are in its own code. Shares are of @p counts' samples throughout."""
+    total = sum(counts.values())
+    functions: Counter[str] = Counter()
+    inlined: dict[str, Counter[tuple[str, int, str]]] = {}
+    for address, n in counts.items():
+        location = result.locations.get(address, Location(address))
+        outer = location.outer
+        name = outer.function if outer is not None and outer.function else location.function
+        functions[name] += n
+        if outer is not None and len(location.frames) > 1:
+            inlined.setdefault(name, Counter())[(outer.file, outer.line, location.frames[-2].function)] += n
+    rows = []
+    for name, n in sorted(functions.items(), key=lambda item: (-item[1], item[0])):
+        row: dict[str, Any] = {"function": name, "samples": n, "samples_pct": _pct(n, total)}
+        if calls := inlined.get(name):
+            row["inlined"] = [
+                {"file": file or None, "line": line or None, "function": function, "samples": m, "samples_pct": _pct(m, total)}
+                for (file, line, function), m in sorted(calls.items(), key=lambda item: (-item[1], item[0]))
+            ]
+        rows.append(row)
     return rows[:top] if top else rows
 
 
@@ -395,6 +428,7 @@ def summary(session: Session, *, symbols: bool = True, machine_file: str | None 
             if callers.get(name):
                 zone["caller_lines"] = caller_lines(callers[name], samples, result, SUMMARY_TOP)
             zone["hot_functions"] = hot_functions(counts, result, SUMMARY_TOP)
+            zone["outer_functions"] = outer_functions(counts, result, SUMMARY_TOP)
         if ext is not None and (theirs := workers.get(name)):
             # Counted apart: they are the workers' share zones' samples too, so in no total above.
             zone["worker_samples"] = sum(theirs.values())
@@ -534,6 +568,7 @@ def zone_lines(session: Session, name: str) -> dict[str, Any]:
         "hot_lines": hot_lines(counts, result),
         "caller_lines": caller_lines(callers, samples, result),
         "hot_functions": hot_functions(counts, result),
+        "outer_functions": outer_functions(counts, result),
         "symbols": _symbols_note(result),
     }
 
@@ -701,7 +736,7 @@ def _text_addresses(data: dict[str, Any], top: int) -> str:
     return "\n".join(lines + _symbols_footer(data.get("symbols")))
 
 
-def _text_lines(data: dict[str, Any], top: int) -> str:
+def _text_lines(data: dict[str, Any], top: int, by: str = "outer") -> str:
     rows = data["hot_lines"][:top] if top else data["hot_lines"]
     lines = [f"{data['name']}: {data['samples']} samples", "", f"{'samples %':>9}  {'samples':>8}  line"]
     for r in rows:
@@ -716,9 +751,13 @@ def _text_lines(data: dict[str, Any], top: int) -> str:
                   f"{'samples %':>9}  {'samples':>8}  line"]  # fmt: skip
         for r in calls[:top] if top else calls:
             lines.append(f"{r['samples_pct']:>9.1f}  {r['samples']:>8}  {_location(r)}  {r['function']}  calls {r['callee']}")
-    functions = data["hot_functions"][:top] if top else data["hot_functions"]
-    lines += ["", f"{'samples %':>9}  {'samples':>8}  function"]
-    lines += [f"{r['samples_pct']:>9.1f}  {r['samples']:>8}  {r['function']}" for r in functions]
+    functions = data["hot_functions"] if by == "inner" else data["outer_functions"]
+    heading = "function, innermost inlined" if by == "inner" else "function, with the calls inlined into it"
+    lines += ["", f"{'samples %':>9}  {'samples':>8}  {heading}"]
+    for r in functions[:top] if top else functions:
+        lines.append(f"{r['samples_pct']:>9.1f}  {r['samples']:>8}  {r['function']}")
+        for call in [c for c in r.get("inlined", []) if c["samples_pct"] >= INLINED_PCT][:INLINED_TOP]:
+            lines.append(f"{'':>21}{call['samples_pct']:>5.1f}%  {_location(call)}  {call['function']}")
     return "\n".join(lines + _symbols_footer(data.get("symbols")))
 
 
@@ -756,6 +795,8 @@ def run(args: argparse.Namespace) -> int:
         raise SystemExit("--lines and --asm take a zone: --zone NAME")
     if args.line is not None and not args.asm:
         raise SystemExit("--line goes with --asm")
+    if args.by is not None and not args.lines:
+        raise SystemExit("--by goes with --lines")
     session = _pick(_load(args.file), args.session)
     if args.numa:
         data = numa_report(session.extensions.get("cpu") if isinstance(session.extensions.get("cpu"), dict) else None)
@@ -768,7 +809,7 @@ def run(args: argparse.Namespace) -> int:
         text = _text_asm(data)
     elif args.lines:
         data = zone_lines(session, args.zone)
-        text = _text_lines(data, args.top)
+        text = _text_lines(data, args.top, args.by or "outer")
     elif args.zone:
         data = zone_addresses(session, args.zone, symbols=not args.no_symbols)
         text = _text_addresses(data, args.top)
