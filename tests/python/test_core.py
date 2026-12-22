@@ -179,6 +179,31 @@ def test_a_python_program_that_never_finalizes_still_gets_its_report(tmp_path):
     assert "py: at exit" in report.read_text()
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_records_nothing_and_exits_cleanly(tmp_path):
+    # The child exits through Python's atexit and the collector's own exit, both of which used to
+    # join a consumer thread that only the parent has, and abort.
+    report = tmp_path / "report.txt"
+    script = (
+        "import os, sys, waggle\n"
+        "with waggle.Zone('py: around the fork'):\n"
+        "    child = os.fork()\n"
+        "    if child == 0:\n"
+        "        with waggle.Zone('py: in the child'):\n"
+        "            waggle.annotate('key', 1)\n"
+        "        assert waggle.snapshot().threads == []\n"
+        "        sys.exit(0)\n"
+        f"    assert os.waitpid(child, 0)[1] == 0 and not os.path.exists({str(report)!r})\n"
+    )
+    env = dict(os.environ, WAGGLE_REPORT="true", WAGGLE_REPORT_FILE=str(report))
+    ran = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert ran.returncode == 0, ran.stderr
+    # Python itself may warn there that the process has other threads.
+    assert "waggle:" not in ran.stderr and "terminating" not in ran.stderr, ran.stderr
+    assert "py: around the fork" in report.read_text()
+    assert "py: in the child" not in report.read_text()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="checks ELF and Mach-O linkage")
 def test_the_module_has_no_collector_of_its_own():
     # One collector per process: the module reaches libwaggle's and defines none of it.

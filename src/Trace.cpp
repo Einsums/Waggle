@@ -206,6 +206,9 @@ auto TraceWriter::open(std::string const &path, DomainTable const &domains) -> s
     if (file == nullptr) {
         return fmt::format("cannot write the trace to {}: {}", path, std::strerror(errno)); // NOLINT(concurrency-mt-unsafe)
     }
+    // flush() writes _buffer whole. A copy in stdio's own buffer could be there when the program
+    // forks, and the child's exit would write it to this file a second time.
+    std::setvbuf(file, nullptr, _IONBF, 0);
     _file             = file;
     _path             = path;
     _domains          = &domains;

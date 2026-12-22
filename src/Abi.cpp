@@ -35,8 +35,8 @@ WAGGLE_NAMESPACE_BEGIN
 // They stay exported functions for the rest of the collector and its tests.
 
 auto Profiler::instance() -> Profiler & {
-    static Profiler p;
-    return p;
+    static Owner const owner;
+    return *owner.profiler;
 }
 
 auto Profiler::thread_channel() -> ThreadChannel & {
@@ -76,8 +76,8 @@ WAGGLE_FORCEINLINE auto active() -> Profiler * {
     return activate();
 }
 
-/// Whether the C interface must do nothing: this copy switched itself off, or its profiler was
-/// destroyed at exit and only the code running after it is left.
+/// Whether the C interface must do nothing: this copy switched itself off, its profiler was
+/// destroyed at exit and only the code running after it is left, or this is a forked child.
 auto unusable() -> bool {
     return waggle::collector_inactive() || Profiler::gone();
 }

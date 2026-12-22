@@ -232,7 +232,7 @@ auto collector_inactive() noexcept -> bool {
 WAGGLE_NAMESPACE_END
 
 extern "C" void waggle_note_duplicate_v1(char const *path, uint32_t major, uint32_t minor) {
-    if (waggle::collector_inactive()) {
+    if (waggle::collector_inactive() || waggle::Profiler::gone()) {
         return;
     }
     waggle::Profiler::instance().note_duplicate({.path = path != nullptr ? path : "", .abi_major = major, .abi_minor = minor});

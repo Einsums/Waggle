@@ -59,6 +59,11 @@ class WAGGLE_EXPORT Server {
     ///        longer final drain and a short wait for one that is late.
     void shutdown(bool viewer_requested = false);
 
+    /// Close a forked child's copies of the listening socket and the advertisement's, which would
+    /// otherwise keep the port taken and the service advertised until the child ends as well. For
+    /// the child alone, as it is forked: takes no lock and allocates nothing.
+    void close_in_forked_child() const noexcept;
+
     /// The port the server listens on, which is the requested one or the first free one after it;
     /// 0 when not listening.
     [[nodiscard]] auto port() const -> uint16_t { return _bound_port; }

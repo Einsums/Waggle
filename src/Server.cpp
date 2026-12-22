@@ -58,6 +58,9 @@ void set_nonblocking(socket_t fd) {
 }
 
 void close_socket(socket_t fd) {
+    // End the connection itself: a forked child may hold a copy of the socket, and the viewer would
+    // otherwise wait for it to end too. Does nothing to a listening socket.
+    ::shutdown(fd, SHUT_WR);
     ::close(fd);
 }
 
@@ -334,6 +337,17 @@ void Server::shutdown(bool viewer_requested) {
         _listen_fd = kNoSocket;
     }
     _bound_port = 0;
+}
+
+void Server::close_in_forked_child() const noexcept {
+#ifndef _WIN32
+    if (_listen_fd != kNoSocket) {
+        ::close(_listen_fd);
+    }
+    if (_mdns != nullptr) {
+        _mdns->close_in_forked_child();
+    }
+#endif
 }
 
 void Server::tick() {

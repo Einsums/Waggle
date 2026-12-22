@@ -85,7 +85,8 @@ struct WAGGLE_EXPORT Profiler {
 
     /// The profiler if it has been built, else null; never builds it.
     static auto built() -> Profiler * { return s_built.load(std::memory_order_acquire); }
-    /// Whether the profiler was destroyed, at exit: from then every entry point does nothing.
+    /// Whether the profiler was destroyed, at exit, or belongs to the process this one was forked
+    /// from: from then every entry point does nothing.
     static auto gone() -> bool { return s_gone.load(std::memory_order_acquire); }
 
     /// The process is exiting (waggle_at_exit): what the last finalize does, unless one already
@@ -369,6 +370,26 @@ struct WAGGLE_EXPORT Profiler {
     }
 
   private:
+    /// Owns the one profiler, destroying it at exit, except in a forked child: its consumer's thread
+    /// is not there to join, its locks may be held by threads that are not there either, and its
+    /// files, sockets and outputs are the parent's. There it is left as it is.
+    struct Owner {
+        Owner() : profiler(new Profiler) {} // NOLINT(cppcoreguidelines-owning-memory)
+        ~Owner() {
+            if (!gone()) {
+                delete profiler; // NOLINT(cppcoreguidelines-owning-memory)
+            }
+        }
+        Owner(Owner const &)            = delete;
+        Owner &operator=(Owner const &) = delete;
+
+        Profiler *const profiler;
+    };
+
+    /// Runs in a child as it is forked: from here the collector does nothing there. Takes no lock
+    /// and allocates nothing, as another thread may have been doing either at the fork.
+    static void on_forked_child() noexcept;
+
     /// Takes the ``WAGGLE_*`` environment, below whatever libraries configure later. No signal
     /// handlers here: the host program owns those.
     Profiler();

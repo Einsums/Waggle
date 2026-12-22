@@ -38,6 +38,10 @@ class MdnsAdvertisement {
     explicit MdnsAdvertisement(Service service);
     ~MdnsAdvertisement();
 
+    /// Close a forked child's copy of the connection to the responder, where the service stays
+    /// advertised until every copy is closed (macOS). For the child alone, as it is forked.
+    void close_in_forked_child() const noexcept;
+
     MdnsAdvertisement(MdnsAdvertisement const &)            = delete;
     MdnsAdvertisement &operator=(MdnsAdvertisement const &) = delete;
 

@@ -34,6 +34,7 @@
 #    include <corecrt_startup.h>
 #    include <io.h>
 #else
+#    include <pthread.h>
 #    include <unistd.h>
 #endif
 
@@ -175,7 +176,26 @@ void register_exit_hook() {
 
 } // namespace
 
+void Profiler::on_forked_child() noexcept {
+    Profiler *const p = s_built.exchange(nullptr, std::memory_order_acq_rel);
+    s_gone.store(true, std::memory_order_release);
+    detach_abi();
+    if (p == nullptr) {
+        return;
+    }
+    std::atomic_ref<int32_t>(p->_enabled).store(0, std::memory_order_relaxed);
+    // The domains' switches are left on, as changing them takes their lock: a zone in the child then
+    // calls in, and is turned away there.
+    if (Server *const server = p->server()) {
+        server->close_in_forked_child();
+    }
+}
+
 Profiler::Profiler() : _consumer(std::make_unique<Consumer>(_strings, _sites)) {
+#ifndef _WIN32
+    // First, so that a child forked while this runs finds the collector off, not half built.
+    pthread_atfork(nullptr, nullptr, &Profiler::on_forked_child);
+#endif
     // Statics are destroyed in the reverse order of their construction, and a program that never
     // calls finalize leaves this destructor to drain the rings and stop the server at exit. So
     // what those reach is built here, before this profiler is, and is destroyed after it.

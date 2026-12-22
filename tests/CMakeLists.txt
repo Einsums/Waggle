@@ -274,6 +274,28 @@ add_test(NAME ${WAGGLE_TEST_PREFIX}ExitWithoutFinalizeSession
 )
 set_tests_properties(${WAGGLE_TEST_PREFIX}ExitWithoutFinalizeSession PROPERTIES FIXTURES_REQUIRED waggle_exit_outputs)
 
+# A forked child leaves the collector to its parent. Windows has no fork.
+if(NOT WIN32)
+  set(_fork_outputs ${CMAKE_CURRENT_BINARY_DIR}/forked_child)
+  add_executable(waggle_ForkedChild_test unit/ForkedChild.cpp)
+  target_link_libraries(waggle_ForkedChild_test PRIVATE Waggle::waggle)
+  add_dependencies(waggle_tests waggle_ForkedChild_test)
+  add_test(NAME ${WAGGLE_TEST_PREFIX}ForkedChildClean COMMAND ${CMAKE_COMMAND} -E rm -f ${_fork_outputs}.txt ${_fork_outputs}.json
+                                                              ${_fork_outputs}.pftrace
+  )
+  set_tests_properties(${WAGGLE_TEST_PREFIX}ForkedChildClean PROPERTIES FIXTURES_SETUP waggle_fork_clean)
+  add_test(NAME ${WAGGLE_TEST_PREFIX}ForkedChild COMMAND waggle_ForkedChild_test)
+  set_tests_properties(
+    ${WAGGLE_TEST_PREFIX}ForkedChild
+    PROPERTIES
+      ENVIRONMENT
+      "WAGGLE_REPORT=true;WAGGLE_REPORT_FILE=${_fork_outputs}.txt;WAGGLE_SAVE=${_fork_outputs}.json;WAGGLE_TRACE=${_fork_outputs}.pftrace"
+      FAIL_REGULAR_EXPRESSION "waggle: could not"
+      FIXTURES_REQUIRED waggle_fork_clean
+      TIMEOUT 300
+  )
+endif()
+
 # The save setting writes a session file with no server running.
 set(_saved_session ${CMAKE_CURRENT_BINARY_DIR}/save_without_server_session.json)
 add_executable(waggle_SaveWithoutServer_test unit/SaveWithoutServer.cpp)

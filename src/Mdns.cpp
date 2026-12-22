@@ -18,6 +18,7 @@
 #if defined(__APPLE__)
 #    include <arpa/inet.h>
 #    include <dns_sd.h>
+#    include <unistd.h>
 #elif defined(__linux__)
 #    include <dlfcn.h>
 #elif defined(_WIN32)
@@ -413,5 +414,13 @@ MdnsAdvertisement::MdnsAdvertisement(Service service) : _backend(std::make_uniqu
 }
 
 MdnsAdvertisement::~MdnsAdvertisement() = default;
+
+void MdnsAdvertisement::close_in_forked_child() const noexcept {
+#ifdef __APPLE__
+    if (_backend->ref != nullptr) {
+        ::close(DNSServiceRefSockFD(_backend->ref));
+    }
+#endif
+}
 
 WAGGLE_NAMESPACE_END

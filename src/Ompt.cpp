@@ -373,7 +373,9 @@ WAGGLE_NAMESPACE_END
 
 extern "C" WAGGLE_C_EXPORT ompt_start_tool_result_t *ompt_start_tool(unsigned int /*omp_version*/, char const *runtime_version) {
     // A copy of the collector that switched itself off leaves OpenMP to the one that did not.
-    if (waggle::collector_inactive() || !waggle::source_requested(waggle::Profiler::instance().settings(), "openmp")) {
+    // So does one that is destroyed, or that belongs to the process this one was forked from.
+    if (waggle::collector_inactive() || waggle::Profiler::gone() ||
+        !waggle::source_requested(waggle::Profiler::instance().settings(), "openmp")) {
         g_state.store(State::Declined);
         return nullptr;
     }
