@@ -624,6 +624,48 @@ def test_the_cpu_diff_marks_changes_beyond_each_zones_noise(tmp_path, monkeypatc
     assert main(["diff", *files, "--cpu", "--format", "json"]) == 0
 
 
+def test_the_cpu_diff_marks_no_zone_without_a_spread_of_calls(tmp_path, capsys):
+    # One call has no spread, whatever it is compared with, so no change in its time can be told
+    # from noise.
+    for before, after in ((1, 1), (1, 100), (100, 1)):
+        a = _counted_session("before", [_timed("setup", before, 10.0, 0.0, 10**10)])
+        b = _counted_session("after", [_timed("setup", after, 10.1, 0.0, 10**10)])
+        for name, data in (("a.json", a), ("b.json", b)):
+            (tmp_path / name).write_text(json.dumps(data))
+        files = [str(tmp_path / "a.json"), str(tmp_path / "b.json")]
+        assert main(["diff", *files, "--cpu", "--format", "json"]) == 0
+        rows = json.loads(capsys.readouterr().out)
+        assert {"time_ms", "gflops"} <= {r["metric"] for r in rows}
+        assert all(r["noise_pct"] is None and r["significant"] is False for r in rows), rows
+        assert main(["diff", *files, "--cpu"]) == 0
+        table = capsys.readouterr().out.splitlines()[2:]
+        assert any("+1.0%" in line for line in table) and not any("*" in line or "±" in line for line in table)
+
+
+def test_the_cpu_diff_takes_the_spread_over_every_thread_a_zone_ran_on(tmp_path):
+    # Called once on each of two threads, for 8 and 12 ms: no thread has a spread, the calls do.
+    def session(label, *means):
+        data = _counted_session(label, [])
+        data["threads"] = {str(i): {"name": f"t{i}", "children": [_timed("share", 1, m, 0.0, 10**9)]} for i, m in enumerate(means)}
+        return session_from_dict(data, label)
+
+    rows = cpu.cpu_diff(session("before", 8.0, 12.0), session("after", 8.5, 12.5), machine_file=str(tmp_path / "none.json"))
+    time = next(r for r in rows if r["metric"] == "time_ms")
+    assert time["change_pct"] == 5.0
+    assert time["noise_pct"] == 120.0  # 3 x sqrt(8 + 8) / 10, each run's variance being 8
+    assert not time["significant"]
+
+
+def test_flat_zones_pool_the_spread_of_their_calls():
+    from waggle.analysis import aggregate_flat
+
+    # The calls 1, 3 and 5, 7, 9 in two places, and a place never called: as 1, 3, 5, 7, 9.
+    parts = [ProfileNode(name="z", call_count=2, exclusive_ms=4.0, stddev_ms=2.0**0.5), ProfileNode(name="z"),
+             ProfileNode(name="z", call_count=3, exclusive_ms=21.0, stddev_ms=2.0)]  # fmt: skip
+    for order in (parts, parts[::-1], [parts[1], parts[0], parts[2]]):
+        assert aggregate_flat(order)[0].stddev_ms == pytest.approx(10.0**0.5)
+
+
 def test_diff_text_adds_the_cpu_section_after_the_times(tmp_path, capsys):
     a = _counted_session("before", [_timed("steady", 100, 10.0, 0.1, 10**10)])
     b = _counted_session("after", [_timed("steady", 100, 10.0 / 1.2, 0.1, 10**10)])

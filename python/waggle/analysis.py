@@ -192,14 +192,25 @@ def sort_tree(nodes: list[ProfileNode], key: str) -> list[ProfileNode]:
 # ---------------------------------------------------------------------------
 
 
+def _pooled_stddev(a: ProfileNode, b: ProfileNode) -> float:
+    """The standard deviation of both nodes' calls taken together, from each one's count, mean and
+    standard deviation (Chan's update, as the collector merges threads)."""
+    if not a.call_count or not b.call_count:
+        return a.stddev_ms if a.call_count else b.stddev_ms
+    calls = a.call_count + b.call_count
+    apart = b.exclusive_ms / b.call_count - a.exclusive_ms / a.call_count
+    squares = sum(n.stddev_ms**2 * (n.call_count - 1) for n in (a, b)) + apart**2 * a.call_count * b.call_count / calls
+    return (squares / (calls - 1)) ** 0.5
+
+
 def _merge_into(total: ProfileNode, node: ProfileNode) -> None:
+    total.stddev_ms = _pooled_stddev(total, node)  # from the counts and times before they are added
     total.exclusive_ms += node.exclusive_ms
     total.inclusive_ms = max(total.inclusive_ms, node.inclusive_ms)
     total.call_count += node.call_count
     if node.exclusive_min_ms > 0:
         total.exclusive_min_ms = min(total.exclusive_min_ms, node.exclusive_min_ms) if total.exclusive_min_ms > 0 else node.exclusive_min_ms
     total.exclusive_max_ms = max(total.exclusive_max_ms, node.exclusive_max_ms)
-    total.stddev_ms = max(total.stddev_ms, node.stddev_ms)
     total.mem_alloc_count += node.mem_alloc_count
     total.mem_free_count += node.mem_free_count
     total.mem_alloc_bytes += node.mem_alloc_bytes

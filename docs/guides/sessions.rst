@@ -55,7 +55,10 @@ Open one in the viewer with ``waggle --load run.json``, or use the command line:
 ``--fail-above PCT`` turns a comparison into a check: it exits 1 when any zone's exclusive time grew by more than ``PCT`` percent, ignoring zones under ``--min-ms``, so a CI job that saves a session per commit fails when something slows down.
 
 When both sessions were recorded with a CPU source (``sampling``, ``roofline`` or ``numa``), the text output adds a CPU section: each zone's time per call, share of the samples, FLOP rate and share of peak, bandwidth, byte efficiency, redundant FLOPs and gap to ideal, before and after.
-Each change is set against the zone's own run-to-run noise, three times the combined standard deviation of its per-call times in the two runs (for a share of samples, of the samples), as the GPU diff does, and one larger is marked ``*``: a change inside the noise is not a change.
+Each change is set against the spread between the zone's own calls, three times the combined standard deviation of its per-call times in the two runs, as the GPU diff does, and one larger is marked ``*``.
+A zone called fewer than twice in either run has no spread, so those changes are never marked.
+A share of samples is set against the uncertainty of the sample counts instead, however many calls there were.
+The spread is what varied inside each run, not from one run to the next: a run slowed as a whole, by heat or by another program, can still be marked, so repeat the runs before relying on a small change.
 ``--cpu`` gives that section alone, in any ``--format``.
 
 Recording a live stream

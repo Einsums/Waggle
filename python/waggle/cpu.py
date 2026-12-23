@@ -459,9 +459,10 @@ def summary(session: Session, *, symbols: bool = True, machine_file: str | None 
 
 def _noise_pct(node_a: Any, node_b: Any) -> float | None:
     """Three times the combined standard deviation of two zones' per-call times, as a percentage of
-    the first's mean: the rule the GPU diff uses, on means, as Waggle keeps no median. A rate that
-    changed by less moved within the zone's own run-to-run spread."""
-    if node_a is None or node_b is None or not node_a.call_count or node_a.exclusive_ms <= 0:
+    the first's mean: the rule the GPU diff uses, on means, as Waggle keeps no median. This is the
+    spread between the calls inside each run, not between runs, which one run a side cannot show.
+    None when either ran fewer than two calls, which have no spread."""
+    if node_a is None or node_b is None or min(node_a.call_count, node_b.call_count) < 2 or node_a.exclusive_ms <= 0:
         return None
     mean_a = node_a.exclusive_ms / node_a.call_count
     return round(300.0 * (node_a.stddev_ms**2 + node_b.stddev_ms**2) ** 0.5 / mean_a, 1)
@@ -469,7 +470,7 @@ def _noise_pct(node_a: Any, node_b: Any) -> float | None:
 
 def cpu_diff(a: Session, b: Session, machine_file: str | None = None) -> list[dict[str, Any]]:
     """Each zone's CPU numbers in session @p a and in @p b, matched by name, with how much each
-    changed and whether by more than the zone's own noise."""
+    changed and whether by more than the spread between the zone's own calls."""
     sa, sb = summary(a, symbols=False, machine_file=machine_file), summary(b, symbols=False, machine_file=machine_file)
     flat_a, flat_b = (
         {n.name: n for n in aggregate_flat([c for t in s.snapshot.threads.values() for c in t.children])} if s.snapshot else {}
@@ -510,8 +511,8 @@ def cpu_diff(a: Session, b: Session, machine_file: str | None = None) -> list[di
 
 
 def _text_diff(rows: list[dict[str, Any]]) -> str:
-    lines = ["CPU, zone by zone (* a change larger than the zone's run-to-run noise):", "",
-             f"{'change':>8}  {'noise':>7}  {'A':>10}  {'B':>10}  {'metric':<16} zone"]  # fmt: skip
+    lines = ["CPU, zone by zone (* a change larger than the spread between the zone's calls):", "",
+             f"{'change':>8}  {'spread':>7}  {'A':>10}  {'B':>10}  {'metric':<16} zone"]  # fmt: skip
     for r in rows:
         change = "" if r["change_pct"] is None else f"{r['change_pct']:+.1f}%"
         noise = "" if r["noise_pct"] is None else f"±{r['noise_pct']:.1f}%"
