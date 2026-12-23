@@ -638,7 +638,8 @@ def test_the_cpu_diff_marks_no_zone_without_a_spread_of_calls(tmp_path, capsys):
         assert {"time_ms", "gflops"} <= {r["metric"] for r in rows}
         assert all(r["noise_pct"] is None and r["significant"] is False for r in rows), rows
         assert main(["diff", *files, "--cpu"]) == 0
-        table = capsys.readouterr().out.splitlines()[2:]
+        # Past the caption, which explains the mark.
+        table = capsys.readouterr().out.partition("CPU, zone by zone")[2].splitlines()[1:]
         assert any("+1.0%" in line for line in table) and not any("*" in line or "±" in line for line in table)
 
 

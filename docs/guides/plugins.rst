@@ -19,6 +19,8 @@ Request handlers
 
 Session sections
     ``waggle::register_session_section("einsums.compute_graphs", section)`` adds a section to saved session files, under ``extensions`` and keyed by your library's namespace.
+    A section named ``<library>.settings`` (``einsums.settings``) holding a flat object of names and values, such as ``{"simd": "neon", "threads": 8}``, is compared by ``waggle diff``, which warns of every value that differs.
+    Put in it what affects speed and does not follow from the commit.
 
 Published messages
     ``waggle::publish("my_event", json)`` sends a message of your own type to every connected viewer.

@@ -48,12 +48,38 @@ Open one in the viewer with ``waggle --load run.json``, or use the command line:
     $ waggle report run.json --tree --thread main
     $ waggle report run.json --format csv > zones.csv
 
+The text output starts with the session's name and one line on what the run was measured under: power, heat, how busy other programs kept the machine, its length and the thread-count variables that were set.
+
 ``waggle diff``
 ---------------
 
 .. waggle-cli:: diff
 
 ``--fail-above PCT`` turns a comparison into a check: it exits 1 when any zone's exclusive time grew by more than ``PCT`` percent, ignoring zones under ``--min-ms``, so a CI job that saves a session per commit fails when something slows down.
+
+Before the table, ``waggle diff`` says why the two runs may not be comparable, if it finds a reason:
+
+.. code-block:: text
+
+    A: decane (2026-12-22T10:02:11)  AC, 0.4 other cores busy, 48 s
+    B: decane (2026-12-22T10:09:40)  AC, then battery after 21 s, 3.1 other cores busy, 63 s
+
+    These runs may not be comparable:
+      B went to battery power during the run, after 21 s
+      B shared the machine: other programs kept 3.1 cores busy (A: 0.4)
+
+It warns when:
+
+- either run was on battery, changed power source, or was in low power mode;
+- one run rose above the nominal heat level and the other did not;
+- other programs kept more than one core busy during either run;
+- the runs differ in machine, number of cores, build type, thread-count variables, or a library's settings (:doc:`plugins` says how a library records them).
+
+What a session does not know is never a warning; a session without conditions, from an older Waggle, gets a line saying so.
+Different commits are shown, not warned about, as comparing them is the usual purpose.
+The comparison is printed all the same.
+``--strict`` makes it exit 1 when there is any warning, for CI.
+With ``--format csv`` or ``json`` the warnings go to standard error, so the output stays readable by a program.
 
 When both sessions were recorded with a CPU source (``sampling``, ``roofline`` or ``numa``), the text output adds a CPU section: each zone's time per call, share of the samples, FLOP rate and share of peak, bandwidth, byte efficiency, redundant FLOPs and gap to ideal, before and after.
 Each change is set against the spread between the zone's own calls, three times the combined standard deviation of its per-call times in the two runs, as the GPU diff does, and one larger is marked ``*``.
