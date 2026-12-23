@@ -30,7 +30,8 @@ Session files
 =============
 
 ``WAGGLE_SAVE=run.json`` writes the session: the program and the libraries that used Waggle, every thread's tree, the allocation track, device work, and what libraries added (Einsums' compute graphs).
-It also records, unasked, what the run was measured under: on macOS whether the machine was on battery at any point, was throttled for heat or in Low Power Mode, and how many cores other programs kept busy; everywhere the run's length, the machine's cores and the thread-count variables that were set.
+It also records, unasked, what the run was measured under: whether the machine was on battery at any point, was throttled for heat or was saving power, how many cores other programs kept busy, the run's length, the machine's cores and the thread-count variables that were set.
+What a platform does not tell is recorded as unknown; :doc:`/reference/formats` says what each one does.
 Saving to a file that already holds sessions appends, so repeated runs collect in one file for comparison.
 The viewer also saves the session it shows (``S``, or ``ctrl+s`` for several).
 

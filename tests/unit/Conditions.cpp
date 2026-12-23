@@ -12,10 +12,17 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
 #    include <csignal>
 #    include <cstdlib>
 #    include <sys/wait.h>
@@ -37,6 +44,21 @@ auto at(double seconds) -> ConditionsReading {
 auto has(std::string const &json, std::string_view part) -> bool {
     return json.find(part) != std::string::npos;
 }
+
+/// A directory of made-up files, as the kernel gives its own, gone with the object.
+struct Files {
+    std::filesystem::path root;
+
+    explicit Files(char const *name) : root(std::filesystem::temp_directory_path() / name) { std::filesystem::remove_all(root); }
+    ~Files() { std::filesystem::remove_all(root); }
+    Files(Files const &)            = delete;
+    Files &operator=(Files const &) = delete;
+
+    void write(std::filesystem::path const &file, std::string_view text) const {
+        std::filesystem::create_directories((root / file).parent_path());
+        std::ofstream(root / file) << text << '\n';
+    }
+};
 
 } // namespace
 
@@ -123,6 +145,88 @@ TEST_CASE("Other programs' CPU use leaves out this one's, and survives the count
     CHECK_FALSE(brief.other_cpu());
 }
 
+TEST_CASE("Linux: the power source is the machine's, not a peripheral's", "[conditions]") {
+    Files const supplies("waggle_conditions_power");
+    auto const  battery = [&] { return linux_conditions::on_battery(supplies.root); };
+    CHECK_FALSE(battery()); // no such directory
+
+    // A mouse is no sign of what the machine runs on.
+    supplies.write("hidpp_battery_0/type", "Battery");
+    supplies.write("hidpp_battery_0/scope", "Device");
+    supplies.write("hidpp_battery_0/status", "Discharging");
+    CHECK_FALSE(battery());
+
+    // A laptop, plugged in, then not. Plugged in decides it even as the battery drains.
+    supplies.write("AC/type", "Mains");
+    supplies.write("AC/online", "1");
+    supplies.write("BAT0/type", "Battery");
+    supplies.write("BAT0/status", "Discharging");
+    CHECK(battery() == false);
+    supplies.write("AC/online", "0");
+    CHECK(battery() == true);
+    supplies.write("BAT0/status", "Unknown");
+    CHECK(battery() == true);
+
+    // One port of several gives power.
+    supplies.write("ucsi-source-psy-1/type", "USB");
+    supplies.write("ucsi-source-psy-1/online", "1");
+    CHECK(battery() == false);
+
+    // Batteries alone: what they are doing says it, and one that does not know does not.
+    Files const alone("waggle_conditions_battery");
+    alone.write("BAT0/type", "Battery");
+    for (auto const &[status, expected] : {std::pair{"Discharging", std::optional(true)},
+                                           {"Full", std::optional(false)},
+                                           {"Not charging", std::optional(false)},
+                                           {"Unknown", std::optional<bool>{}}}) {
+        INFO(status);
+        alone.write("BAT0/status", status);
+        CHECK(linux_conditions::on_battery(alone.root) == expected);
+    }
+}
+
+TEST_CASE("Linux: throttle counts are summed over the processors, and none is not zero", "[conditions]") {
+    Files const cpus("waggle_conditions_throttle");
+    cpus.write("cpu0/online", "1");
+    cpus.write("cpufreq/thermal_throttle/core_throttle_count", "1000"); // not a processor
+    CHECK_FALSE(linux_conditions::throttles(cpus.root));
+    cpus.write("cpu0/thermal_throttle/core_throttle_count", "0");
+    CHECK(linux_conditions::throttles(cpus.root) == 0U);
+    cpus.write("cpu0/thermal_throttle/package_throttle_count", "7");
+    cpus.write("cpu11/thermal_throttle/core_throttle_count", "5");
+    CHECK(linux_conditions::throttles(cpus.root) == 12U);
+}
+
+TEST_CASE("Linux: the machine's busy time leaves out idle time and waits", "[conditions]") {
+    // user nice system idle iowait irq softirq steal guest guest_nice
+    CHECK(linux_conditions::machine_busy("cpu  100 20 30 9000 800 4 5 6 50 10\ncpu0 1 1 1 1 1 1 1 1 1 1\n", 100) == 165U);
+    CHECK(linux_conditions::machine_busy("cpu  1000 0 0 0 0 0 0 0 0 0", 1000) == 100U);
+    // Past 2^32 it wraps, as the difference of two readings allows for.
+    CHECK(linux_conditions::machine_busy("cpu  4294967300 0 0 0 0 0 0 0 0 0", 100) == 4U);
+    CHECK_FALSE(linux_conditions::machine_busy("", 100));
+    CHECK_FALSE(linux_conditions::machine_busy("cpu  1 2", 100));
+}
+
+TEST_CASE("A throttle count that rose is heat holding the machine back", "[conditions]") {
+    auto const thermal = [](std::initializer_list<uint64_t> counts) {
+        RunConditions run;
+        double        t = 0;
+        for (auto const count : counts) {
+            auto reading      = at(t);
+            reading.throttles = count;
+            run.add(reading);
+            t += 5;
+        }
+        return run.json();
+    };
+    // One reading says how often since the machine started, which is nothing of this run.
+    CHECK(has(thermal({40}), R"("thermal":{"start":"unknown","end":"unknown","worst":"unknown"})"));
+    CHECK(has(thermal({40, 40}), R"("thermal":{"start":"nominal","end":"nominal","worst":"nominal"})"));
+    CHECK(has(thermal({40, 40, 43, 43}), R"("thermal":{"start":"nominal","end":"nominal","worst":"throttled"})"));
+    // A processor taken offline takes its count with it.
+    CHECK(has(thermal({40, 41, 12}), R"("thermal":{"start":"throttled","end":"throttled","worst":"throttled"})"));
+}
+
 TEST_CASE("The machine's own state is one of the known ones", "[conditions]") {
     auto const reading = read_conditions();
     if (reading.thermal) {
@@ -132,12 +236,13 @@ TEST_CASE("The machine's own state is one of the known ones", "[conditions]") {
 #ifdef __APPLE__
     CHECK(reading.on_battery);
     CHECK(reading.low_power_mode);
-    CHECK(reading.machine_busy);
 #endif
-#ifndef _WIN32
+#ifdef _WIN32
+    CHECK(reading.low_power_mode);
+#endif
+    CHECK(reading.machine_busy);
     REQUIRE(reading.own_busy_s);
     CHECK(*reading.own_busy_s > 0);
-#endif
 }
 
 #ifndef _WIN32
@@ -163,7 +268,11 @@ TEST_CASE("A forked child can take a reading", "[conditions]") {
     REQUIRE(child >= 0);
     if (child == 0) {
         auto const reading = read_conditions();
+#    ifdef __APPLE__
         _exit(reading.own_busy_s && !reading.on_battery ? 0 : 1);
+#    else
+        _exit(reading.own_busy_s ? 0 : 1);
+#    endif
     }
     int status = 0;
     REQUIRE(waitpid(child, &status, 0) == child);
@@ -172,24 +281,35 @@ TEST_CASE("A forked child can take a reading", "[conditions]") {
 }
 #endif
 
-#ifdef __APPLE__
 TEST_CASE("Another process keeping a core busy counts as one", "[conditions]") {
     RunConditions run;
-    pid_t const   child = fork();
+#ifdef _WIN32
+    STARTUPINFOA        startup{.cb = sizeof(STARTUPINFOA)};
+    PROCESS_INFORMATION child{};
+    char                command[] = "cmd.exe /d /c for /L %i in (0,0,1) do @rem"; // NOLINT: written to; never ends
+    REQUIRE(CreateProcessA(nullptr, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child) != 0);
+#else
+    pid_t const child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
         for (unsigned volatile i = 0;; i = i + 1) {
         }
     }
+#endif
     run.add(read_conditions());
     std::this_thread::sleep_for(std::chrono::seconds(2));
     run.add(read_conditions());
+#ifdef _WIN32
+    TerminateProcess(child.hProcess, 0);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+#else
     kill(child, SIGKILL);
     waitpid(child, nullptr, 0);
+#endif
+    WARN(run.json()); // printed when it passes too: "unknown" is allowed, so CI's log shows what each platform gave
     REQUIRE(run.other_cpu());
-    INFO(run.json());
     // Only from below: what else the machine is doing is not the test's to say.
     CHECK(*run.other_cpu() > 0.7);
     CHECK(*run.other_cpu() <= std::thread::hardware_concurrency());
 }
-#endif

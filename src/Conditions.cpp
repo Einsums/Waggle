@@ -10,13 +10,25 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string_view>
+#include <system_error>
 #include <thread>
 
 #include "Detail/JsonEscape.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
 #    include <sys/resource.h>
 #    include <unistd.h>
 #endif
@@ -111,8 +123,53 @@ auto sysctl_int(char const *name) -> std::optional<int> {
 
 #endif
 
+#ifdef _WIN32
+
+/// A FILETIME that holds a length of time, in its units of 100 ns.
+auto ticks_of(FILETIME const &time) -> uint64_t {
+    return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+void read_power(ConditionsReading &reading) {
+    SYSTEM_POWER_STATUS status{};
+    if (GetSystemPowerStatus(&status) == 0) {
+        return;
+    }
+    if (status.ACLineStatus == 0 || status.ACLineStatus == 1) { // 255 is unknown
+        reading.on_battery = status.ACLineStatus == 0;
+    }
+    reading.low_power_mode = status.SystemStatusFlag == 1; // battery saver
+}
+
+auto read_machine_busy() -> std::optional<uint32_t> {
+    // Past 64 processors Windows splits them into groups, and the times may be one group's alone.
+    if (GetActiveProcessorGroupCount() != 1) {
+        return std::nullopt;
+    }
+    FILETIME idle{}, kernel{}, user{};
+    if (GetSystemTimes(&idle, &kernel, &user) == 0) {
+        return std::nullopt;
+    }
+    // The kernel's time includes the idle time.
+    return static_cast<uint32_t>((ticks_of(kernel) + ticks_of(user) - ticks_of(idle)) / 100'000);
+}
+
+#endif
+
+/// The first line of @p file; empty when it cannot be read.
+auto first_line(std::filesystem::path const &file) -> std::string {
+    std::string line;
+    std::getline(std::ifstream(file), line);
+    return line;
+}
+
 auto read_own_busy() -> std::optional<double> {
-#ifndef _WIN32
+#ifdef _WIN32
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) != 0) {
+        return static_cast<double>(ticks_of(kernel) + ticks_of(user)) * 1e-7;
+    }
+#else
     rusage usage{};
     if (getrusage(RUSAGE_SELF, &usage) == 0) {
         auto const seconds = [](timeval const &t) { return static_cast<double>(t.tv_sec) + (static_cast<double>(t.tv_usec) * 1e-6); };
@@ -123,7 +180,8 @@ auto read_own_busy() -> std::optional<double> {
 }
 
 auto thermal_name(std::optional<int> level) -> std::string_view {
-    constexpr std::array<std::string_view, 5> kNames{"nominal", "moderate", "heavy", "trapping", "sleeping"};
+    constexpr std::array<std::string_view, kThermalThrottled + 1> kNames{"nominal",  "moderate", "heavy",
+                                                                         "trapping", "sleeping", "throttled"};
     return level && *level >= 0 && static_cast<size_t>(*level) < kNames.size() ? kNames[static_cast<size_t>(*level)] : "unknown";
 }
 
@@ -162,6 +220,74 @@ auto env_json() -> std::string {
 
 } // namespace
 
+namespace linux_conditions {
+
+auto on_battery(std::filesystem::path const &directory) -> std::optional<bool> {
+    bool                               unplugged = false; // a supply from outside is there, and gives nothing
+    std::vector<std::filesystem::path> batteries;
+    std::error_code                    error;
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        auto const &supply = it->path();
+        if (first_line(supply / "scope") == "Device") {
+            continue; // a mouse's or a headset's, not the machine's
+        }
+        auto const type = first_line(supply / "type");
+        if (type == "Battery") {
+            batteries.push_back(supply);
+        } else if (type == "Mains" || type == "Wireless" || type.starts_with("USB")) {
+            auto const online = first_line(supply / "online");
+            if (!online.empty() && online != "0") {
+                return false;
+            }
+            unplugged = unplugged || online == "0";
+        }
+    }
+    // Only now, as asking a battery can take the firmware milliseconds.
+    bool charged = false;
+    for (auto const &battery : batteries) {
+        auto const status = first_line(battery / "status");
+        if (status == "Discharging") {
+            return true;
+        }
+        charged = charged || status == "Charging" || status == "Full" || status == "Not charging";
+    }
+    if (charged) {
+        return false; // on a supply the kernel does not list
+    }
+    return unplugged && !batteries.empty() ? std::optional(true) : std::nullopt;
+}
+
+auto throttles(std::filesystem::path const &directory) -> std::optional<uint64_t> {
+    std::optional<uint64_t> total;
+    std::error_code         error;
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        auto const name = it->path().filename().string();
+        if (name.size() < 4 || !name.starts_with("cpu") || std::isdigit(static_cast<unsigned char>(name[3])) == 0) {
+            continue; // cpufreq, cpuidle
+        }
+        for (char const *count : {"core_throttle_count", "package_throttle_count"}) {
+            uint64_t value = 0;
+            if (std::ifstream(it->path() / "thermal_throttle" / count) >> value) {
+                total = total.value_or(0) + value;
+            }
+        }
+    }
+    return total;
+}
+
+auto machine_busy(std::string_view proc_stat, long ticks_per_second) -> std::optional<uint32_t> {
+    std::istringstream in{std::string(proc_stat.substr(0, proc_stat.find('\n')))};
+    std::string        label;
+    uint64_t           user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    // The two after these, the guests' times, are in user and nice already.
+    if (!(in >> label >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal) || label != "cpu" || ticks_per_second <= 0) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>((user + nice + system + irq + softirq + steal) * 100 / static_cast<uint64_t>(ticks_per_second));
+}
+
+} // namespace linux_conditions
+
 auto read_conditions() -> ConditionsReading {
     ConditionsReading reading;
 #ifdef __APPLE__
@@ -170,6 +296,13 @@ auto read_conditions() -> ConditionsReading {
         reading.low_power_mode = read_low_power_mode();
         reading.thermal        = read_thermal();
     }
+    reading.machine_busy = read_machine_busy();
+#elif defined(__linux__)
+    reading.on_battery   = linux_conditions::on_battery("/sys/class/power_supply");
+    reading.throttles    = linux_conditions::throttles("/sys/devices/system/cpu");
+    reading.machine_busy = linux_conditions::machine_busy(first_line("/proc/stat"), sysconf(_SC_CLK_TCK));
+#elif defined(_WIN32)
+    read_power(reading);
     reading.machine_busy = read_machine_busy();
 #endif
     // Together and last, so that the times cover the same interval.
@@ -186,9 +319,15 @@ void RunConditions::read_environment() {
 }
 
 void RunConditions::add(ConditionsReading const &reading) {
+    auto thermal = reading.thermal;
     if (!_first) {
         _first = reading;
     } else {
+        // A count says something of the stretch since the last reading, not of the moment. It falls
+        // when a processor is taken offline, which says nothing.
+        if (reading.throttles && _last.throttles && *reading.throttles >= *_last.throttles) {
+            thermal = *reading.throttles > *_last.throttles ? kThermalThrottled : 0;
+        }
         // Between neighbours, as the machine's count wraps in a long run.
         if (reading.machine_busy && _last.machine_busy && reading.own_busy_s && _last.own_busy_s) {
             _machine_busy_s += static_cast<double>(*reading.machine_busy - *_last.machine_busy) / 100.0;
@@ -206,12 +345,12 @@ void RunConditions::add(ConditionsReading const &reading) {
         }
         _battery_end = reading.on_battery;
     }
-    if (reading.thermal) {
+    if (thermal) {
         if (!_thermal_start) {
-            _thermal_start = reading.thermal;
+            _thermal_start = thermal;
         }
-        _thermal_end   = reading.thermal;
-        _thermal_worst = std::max(_thermal_worst.value_or(0), *reading.thermal);
+        _thermal_end   = thermal;
+        _thermal_worst = std::max(_thermal_worst.value_or(0), *thermal);
     }
     if (reading.low_power_mode) {
         // On for any of the run is what a reader must know.

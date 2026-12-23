@@ -77,6 +77,10 @@ jobs:
           PYTHONPATH: build/python
         run: python .github/scripts/source_status.py
 
+      - name: Show the run conditions read here
+        # A platform that cannot tell says unknown and passes, so the readings are in the log.
+        run: ctest --test-dir build -R Conditions -V
+
       - name: Test
         run: ctest --test-dir build --output-on-failure -j4
 
@@ -109,6 +113,10 @@ jobs:
 
       - name: Build
         run: cmake --build build --target all waggle_tests
+
+      - name: Show the run conditions read here
+        # A platform that cannot tell says unknown and passes, so the readings are in the log.
+        run: ctest --test-dir build -R Conditions -V
 
       - name: Test
         run: ctest --test-dir build --output-on-failure -j4

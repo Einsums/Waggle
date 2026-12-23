@@ -49,8 +49,13 @@ Each session holds:
     ``"waggle-session"`` and ``1``.
 ``label``, ``meta``
     The session's name, and the program as in the stream's ``meta`` message, without ``handlers``.
-    ``conditions`` is what the run was measured under, from readings as it started, every 5 seconds, and as the file was written: ``power`` (``start``, ``end``: ``ac``, ``battery`` or ``unknown``; ``changes``, each ``[seconds, source]``), ``low_power_mode`` (true if it was on at any reading), ``thermal`` (``start``, ``end`` and ``worst``: ``nominal``, ``moderate``, ``heavy``, ``trapping``, ``sleeping`` or ``unknown``), ``other_cpu`` (cores every other process together kept busy, on average), ``duration_s``, ``cores`` (``logical`` and, where the machine has two kinds, ``performance`` and ``efficiency``) and ``env`` (those set of ``OMP_NUM_THREADS``, ``VECLIB_MAXIMUM_THREADS``, ``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS``; no other variable is read).
-    What the platform does not tell is ``unknown`` or null; power, thermal pressure, Low Power Mode and ``other_cpu`` are read on macOS only.
+    ``conditions`` is what the run was measured under, from readings as it started, every 5 seconds, and as the file was written: ``power`` (``start``, ``end``: ``ac``, ``battery`` or ``unknown``; ``changes``, each ``[seconds, source]``), ``low_power_mode`` (true if it was on at any reading), ``thermal`` (``start``, ``end`` and ``worst``: ``nominal``, ``moderate``, ``heavy``, ``trapping``, ``sleeping``, ``throttled`` or ``unknown``), ``other_cpu`` (cores every other process together kept busy, on average), ``duration_s``, ``cores`` (``logical`` and, where the machine has two kinds, ``performance`` and ``efficiency``) and ``env`` (those set of ``OMP_NUM_THREADS``, ``VECLIB_MAXIMUM_THREADS``, ``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS``; no other variable is read).
+    What the platform does not tell is ``unknown`` or null.
+    ``power`` and ``other_cpu`` are read on every platform: a Linux machine that lists no power supply, as most desktops and servers do not, gives ``unknown``, and so does ``other_cpu`` on Windows with more than 64 processors, as null.
+    On a Linux virtual machine ``other_cpu`` includes the time the host gave to others while the machine had work to do.
+    ``low_power_mode`` is macOS's Low Power Mode and Windows' battery saver; Linux gives null.
+    ``thermal`` is macOS's pressure level; on Linux with an Intel processor, ``throttled`` where a processor slowed itself for heat since the reading before, else ``nominal``, so that ``start`` is the first stretch between two readings; elsewhere ``unknown``.
+    ``performance`` and ``efficiency`` cores are told apart on macOS only.
 ``seq``, ``dropped``, ``threads``
     The call trees, as in the stream's ``snapshot`` message.
 ``memory``, ``devices``

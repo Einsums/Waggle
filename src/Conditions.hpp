@@ -9,8 +9,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,14 +26,37 @@ struct ConditionsReading {
     std::optional<bool> on_battery;
     std::optional<bool> low_power_mode;
     /// How hard the system is holding the machine back to keep it cool: 0 for not at all, up to 4
-    /// (macOS's thermal pressure levels).
+    /// (macOS's thermal pressure levels), or kThermalThrottled.
     std::optional<int> thermal;
+    /// How often the processors have slowed themselves to keep cool since the machine started, where
+    /// the platform counts that in place of giving a level (Linux on Intel).
+    std::optional<uint64_t> throttles;
     /// CPU time every process has used on every core, in hundredths of a second, modulo 2^32: only
-    /// the difference between two readings means anything.
+    /// the difference between two readings means anything. On a virtual machine it includes the time
+    /// the host gave to others while this one had work, where the system says (Linux).
     std::optional<uint32_t> machine_busy;
     /// CPU time this process has used, in seconds.
     std::optional<double> own_busy_s;
 };
+
+/// The thermal level of a stretch of the run in which ConditionsReading::throttles rose: the
+/// platform says that heat held the machine back, not how much.
+inline constexpr int kThermalThrottled = 5;
+
+/// Linux's readings, from the files it gives them in. Built everywhere, so that the tests can read
+/// made-up ones on any machine.
+namespace linux_conditions {
+/// Whether the machine runs on its battery, from the supplies under @p directory
+/// (/sys/class/power_supply); empty where none of them says, as on most desktops and servers.
+WAGGLE_EXPORT auto on_battery(std::filesystem::path const &directory) -> std::optional<bool>;
+
+/// The throttle counts of every processor under @p directory (/sys/devices/system/cpu), summed;
+/// empty where the kernel keeps none.
+WAGGLE_EXPORT auto throttles(std::filesystem::path const &directory) -> std::optional<uint64_t>;
+
+/// ConditionsReading::machine_busy from the text of /proc/stat, which counts @p ticks_per_second.
+WAGGLE_EXPORT auto machine_busy(std::string_view proc_stat, long ticks_per_second) -> std::optional<uint32_t>;
+} // namespace linux_conditions
 
 /// Read the machine's state now. On macOS it costs some 150 us, nearly all of it asking for the power
 /// source, and the first reading about 1 ms. A child forked by a process that had loaded the collector
