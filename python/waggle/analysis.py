@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from math import comb
+from statistics import median
 from typing import Any
 
 from .model import ProfileNode, ProfileSnapshot
@@ -355,6 +357,64 @@ def compare_snapshots(a: ProfileSnapshot | None, b: ProfileSnapshot | None) -> l
             )
         )
     rows.sort(key=lambda r: abs(r.delta_ms), reverse=True)
+    return rows
+
+
+#: The smallest change between medians worth marking, in percent.
+MIN_CHANGE_PCT = 1.0
+
+
+def separated(a: Sequence[float], b: Sequence[float]) -> bool:
+    """Whether every value of one side lies beyond every value of the other. One value has no
+    measure of noise, so a side needs at least two."""
+    return len(a) > 1 and len(b) > 1 and (max(a) < min(b) or max(b) < min(a))
+
+
+def chance_of_separation(runs_a: int, runs_b: int) -> float:
+    """How often runs of the same program separate by luck: two of the orders their times can fall in."""
+    return 2 / comb(runs_a + runs_b, runs_a) if runs_a > 1 and runs_b > 1 else 0.0
+
+
+@dataclass
+class RunsRow:
+    """One zone over two sets of runs: its exclusive time in each run, 0 in one without it."""
+
+    name: str
+    a: list[float]
+    b: list[float]
+
+    @property
+    def median_a(self) -> float:
+        return median(self.a)
+
+    @property
+    def median_b(self) -> float:
+        return median(self.b)
+
+    @property
+    def delta_ms(self) -> float:
+        return self.median_b - self.median_a
+
+    @property
+    def delta_pct(self) -> float | None:
+        """The change from A's median, None where the zone took no time there."""
+        return self.delta_ms / self.median_a * 100.0 if self.median_a > 0 else None
+
+    def large_enough(self, min_ms: float) -> bool:
+        return max(self.median_a, self.median_b) >= min_ms
+
+    def marked(self, min_ms: float) -> bool:
+        """Whether the change holds up across the runs, and matters."""
+        pct = self.delta_pct
+        return self.large_enough(min_ms) and separated(self.a, self.b) and (pct is None or abs(pct) >= MIN_CHANGE_PCT)
+
+
+def compare_runs(a: Sequence[ProfileSnapshot], b: Sequence[ProfileSnapshot]) -> list[RunsRow]:
+    """Every zone of two sets of runs, largest change between medians first."""
+    flat_a, flat_b = ([{n.name: n.exclusive_ms for n in aggregate_flat(s.all_roots())} for s in side] for side in (a, b))
+    names = {name for run in (*flat_a, *flat_b) for name in run}
+    rows = [RunsRow(name, [r.get(name, 0.0) for r in flat_a], [r.get(name, 0.0) for r in flat_b]) for name in names]
+    rows.sort(key=lambda r: (-abs(r.delta_ms), r.name))
     return rows
 
 

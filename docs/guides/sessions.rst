@@ -81,11 +81,49 @@ The comparison is printed all the same.
 ``--strict`` makes it exit 1 when there is any warning, for CI.
 With ``--format csv`` or ``json`` the warnings go to standard error, so the output stays readable by a program.
 
+Several runs of each side
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+One run of each program cannot tell a change from the difference between two runs of the same program.
+Save several of each, taking turns, one file per side:
+
+.. code-block:: bash
+
+    for i in 1 2 3 4 5; do
+      WAGGLE_SAVE=old.json ./old-build/program
+      WAGGLE_SAVE=new.json ./new-build/program
+    done
+    waggle diff old.json new.json --runs
+
+Saving appends, so start from files that do not exist yet; ``waggle diff`` warns when one side's runs are of different commits.
+Each zone's time in a run is its exclusive time over all threads, 0 in a run without it, and the table gives the median, smallest and largest over the runs of each side:
+
+.. code-block:: text
+
+    A: old.json, 5 runs
+    B: new.json, 5 runs, interleaved with A's
+
+    42 zone(s) of at least 1 ms compared; chance alone would mark up to about 0.33 of them.
+
+    change   A median ms (min-max)  B median ms (min-max)  zone
+    -56.0%*    418.2 (411.0-429.3)    184.1 (181.3-190.2)  packed_gemm
+     +3.3%     61.20 (58.10-66.40)    63.20 (59.00-67.30)  sort
+
+A change is marked ``*`` when every run of one side beats every run of the other, the medians differ by 1% or more, and the zone's median is at least ``--min-ms`` on one side.
+Runs of the same program separate like that by luck too, the less often the more runs there are: in 10% of zones with three runs of each, 0.8% with five and 0.06% with seven.
+The line above the table says how many zones that makes for the runs given.
+A single disturbed run can hide a real change, as one overlap is enough to withhold the mark; more runs, or running again, settles it.
+With only one run on a side nothing is marked.
+
+If one side's runs all came before the other's, ``waggle diff`` says so, as a machine that warmed up in between looks like a slower program.
+That does not fail ``--strict``, since a saved baseline is always older.
+``--fail-above PCT`` with ``--runs`` fails only for a zone that is marked and whose median grew by more than ``PCT`` percent; it needs two or more runs on each side.
+
 When both sessions were recorded with a CPU source (``sampling``, ``roofline`` or ``numa``), the text output adds a CPU section: each zone's time per call, share of the samples, FLOP rate and share of peak, bandwidth, byte efficiency, redundant FLOPs and gap to ideal, before and after.
 Each change is set against the spread between the zone's own calls, three times the combined standard deviation of its per-call times in the two runs, as the GPU diff does, and one larger is marked ``*``.
 A zone called fewer than twice in either run has no spread, so those changes are never marked.
 A share of samples is set against the uncertainty of the sample counts instead, however many calls there were.
-The spread is what varied inside each run, not from one run to the next: a run slowed as a whole, by heat or by another program, can still be marked, so repeat the runs before relying on a small change.
+The spread is what varied inside each run, not from one run to the next: a run slowed as a whole, by heat or by another program, can still be marked, so compare several runs with ``--runs`` before relying on a small change (the CPU section itself compares two sessions only).
 ``--cpu`` gives that section alone, in any ``--format``.
 
 Recording a live stream

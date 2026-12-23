@@ -16,8 +16,8 @@ import io
 import json
 import sys
 
-from .analysis import aggregate_flat, compare_snapshots, name_matches, walk
-from .conditions import Comparability, comparability, describe
+from .analysis import MIN_CHANGE_PCT, RunsRow, aggregate_flat, chance_of_separation, compare_runs, compare_snapshots, name_matches, walk
+from .conditions import Comparability, comparability, describe, order_of_runs
 from .session import Session, read_session_file, session_from_dict
 
 
@@ -36,9 +36,15 @@ def add_parsers(sub) -> None:
         "diff",
         help="Compare two saved sessions zone by zone",
         description="Compare two sessions: A and B are files, or one file holding several sessions "
-        "(then the first and last are compared unless --sessions picks two).",
+        "(then the first and last are compared unless --sessions picks two). With --runs, two files of "
+        "several runs each.",
     )
     diff.add_argument("files", nargs="+", metavar="FILE", help="one or two session files")
+    diff.add_argument(
+        "--runs",
+        action="store_true",
+        help="compare all the runs in each file: medians, marking (*) a change only when every run of one side beats every run of the other",
+    )
     diff.add_argument("--sessions", nargs=2, metavar=("A", "B"), help="index or label of each session to compare")
     diff.add_argument("--filter", default="", help="only zones whose name matches this regex")
     diff.add_argument("--top", type=int, default=0, help="only the N largest changes (default: all)")
@@ -49,7 +55,7 @@ def add_parsers(sub) -> None:
         metavar="PCT",
         help="exit 1 if any zone's exclusive time grew by more than PCT percent (zones under --min-ms ignored)",
     )
-    diff.add_argument("--min-ms", type=float, default=1.0, help="ignore zones below this in A for --fail-above (default: 1)")
+    diff.add_argument("--min-ms", type=float, default=1.0, help="ignore zones below this in A for --fail-above; with --runs, mark none below it on both sides (default: 1)")
     diff.add_argument(
         "--strict",
         action="store_true",
@@ -152,20 +158,43 @@ def report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _heading(a: Session, b: Session, found: Comparability) -> str:
-    """What a comparison's text starts with: the two runs, and what stands between them."""
+def _heading(a: Session, b: Session) -> list[str]:
     width = max(len(a.label), len(b.label))
-    lines = [f"{name}: {s.label.ljust(width)}  {describe(s)}" for name, s in (("A", a), ("B", b))]
-    if found.notes:
-        lines += ["", *found.notes]
-    if found.warnings:
-        lines += ["", "These runs may not be comparable:", *(f"  {w}" for w in found.warnings)]
-    return "\n".join([*lines, ""])
+    return [f"{name}: {s.label.ljust(width)}  {describe(s)}" for name, s in (("A", a), ("B", b))]
+
+
+def _say(args: argparse.Namespace, heading: list[str], found: Comparability) -> None:
+    """What a comparison starts with: what is compared, and what stands between the two sides."""
+    if args.format == "text":
+        lines = heading
+        if found.notes:
+            lines += ["", *found.notes]
+        if found.warnings:
+            lines += ["", "These runs may not be comparable:", *(f"  {w}" for w in found.warnings)]
+        print("\n".join([*lines, ""]))
+    else:  # for a program to read, so what a person should know goes beside it
+        for line in [*found.notes, *(f"may not be comparable: {w}" for w in found.warnings)]:
+            print(line, file=sys.stderr)
+
+
+def _exit_code(args: argparse.Namespace, found: Comparability, grew: list[tuple[str, float]]) -> int:
+    """1, saying why, when a check the arguments ask for fails; @p grew has the zones that slowed
+    down by more than ``--fail-above``, in percent."""
+    sys.stdout.flush()  # so that what follows on standard error comes after it in a log
+    if grew:
+        names = ", ".join(f"{name} (+{pct:.1f}%)" for name, pct in grew[:10])
+        print(f"{len(grew)} zone(s) grew by more than {args.fail_above:g}%: {names}", file=sys.stderr)
+    unfair = args.strict and bool(found.warnings)
+    if unfair:
+        print(f"--strict: {len(found.warnings)} reason(s) these runs may not be comparable", file=sys.stderr)
+    return 1 if grew or unfair else 0
 
 
 def diff_sessions(args: argparse.Namespace) -> int:
     if len(args.files) > 2:
         raise SystemExit("diff takes one or two files")
+    if args.runs:
+        return _diff_runs(args)
     if len(args.files) == 2:
         a_all, b_all = _load(args.files[0]), _load(args.files[1])
         picks = args.sessions or ("-1", "-1")
@@ -175,19 +204,91 @@ def diff_sessions(args: argparse.Namespace) -> int:
         if len(sessions) < 2 and not args.sessions:
             raise SystemExit(f"{args.files[0]} holds one session; give a second file")
         a, b = (_pick(sessions, w) for w in (args.sessions or ("0", "-1")))
-    found = comparability(a, b)
-    if args.format == "text":
-        print(_heading(a, b, found))
-    else:  # for a program to read, so what a person should know goes beside it
-        for line in [*found.notes, *(f"may not be comparable: {w}" for w in found.warnings)]:
-            print(line, file=sys.stderr)
+    found = comparability([a], [b])
+    _say(args, _heading(a, b), found)
     _compare(args, a, b)
-    sys.stdout.flush()  # so that what follows on standard error comes after it in a log
-    failed = args.fail_above is not None and _grew(args, a, b)
-    if args.strict and found.warnings:
-        print(f"--strict: {len(found.warnings)} reason(s) these runs may not be comparable", file=sys.stderr)
-        failed = True
-    return 1 if failed else 0
+    return _exit_code(args, found, _grew(args, a, b))
+
+
+def _ms(value: float) -> str:
+    """Milliseconds to about four digits."""
+    return f"{value:.{0 if value >= 1000 else 1 if value >= 100 else 2 if value >= 10 else 3}f}"
+
+
+def _count(value: float) -> str:
+    return f"{value:.0f}" if value >= 10 else f"{value:.2g}"
+
+
+def _diff_runs(args: argparse.Namespace) -> int:
+    """Compare every run in one file with every run in the other."""
+    if len(args.files) != 2:
+        raise SystemExit("--runs takes two files, one for the runs of each side")
+    if args.sessions:
+        raise SystemExit("--runs takes every session in each file; leave out --sessions")
+    if args.cpu:
+        raise SystemExit("--cpu compares two sessions; leave out --runs")
+    a, b = _load(args.files[0]), _load(args.files[1])
+    for path, side in zip(args.files, (a, b)):
+        for i, session in enumerate(side):
+            if session.snapshot is None:
+                raise SystemExit(f"{path}: session {i} has no profile data")
+    single = [name for name, side in (("A", a), ("B", b)) if len(side) < 2]
+    if single and args.fail_above is not None:
+        raise SystemExit(f"--fail-above with --runs needs at least two runs on each side; only one in {' and '.join(single)}")
+
+    found = comparability(a, b)
+    first = order_of_runs(a, b)
+    if first and not single:
+        second = "B" if first == "A" else "A"
+        found.notes.append(
+            f"Every {first} run came before every {second} run, so a machine that warmed up or slowed down in between "
+            f"would look like a change. Interleave them: A, B, A, B."
+        )
+    counts = [f"{len(side)} run{'s' if len(side) > 1 else ''}" for side in (a, b)]
+    interleaved = ", interleaved with A's" if first == "" and not single else ""
+    _say(args, [f"A: {args.files[0]}, {counts[0]}", f"B: {args.files[1]}, {counts[1]}{interleaved}"], found)
+
+    rows = [r for r in compare_runs([s.snapshot for s in a], [s.snapshot for s in b]) if name_matches(r.name, args.filter)]
+    compared = sum(r.large_enough(args.min_ms) for r in rows)
+    summary = f"{compared} zone(s) of at least {args.min_ms:g} ms compared; "
+    if single:
+        summary += "none is marked, as a single run has no measure of noise."
+    else:
+        summary += f"chance alone would mark up to about {_count(compared * chance_of_separation(len(a), len(b)))} of them."
+    shown = rows[: args.top] if args.top else rows
+    if args.format == "text":
+        print(summary)
+        print()
+        print(_text_runs(shown, args.min_ms))
+    else:
+        print(summary, file=sys.stderr)
+        _emit(
+            [
+                {"delta_ms": r.delta_ms, "delta_pct": r.delta_pct, "significant": r.marked(args.min_ms),
+                 "a_ms": r.median_a, "a_min_ms": min(r.a), "a_max_ms": max(r.a),
+                 "b_ms": r.median_b, "b_min_ms": min(r.b), "b_max_ms": max(r.b), "name": r.name}
+                for r in shown
+            ],
+            ["delta_ms", "delta_pct", "significant", "a_ms", "a_min_ms", "a_max_ms", "b_ms", "b_min_ms", "b_max_ms", "name"],
+            args.format,
+        )  # fmt: skip
+    grew = [(r.name, r.delta_pct) for r in rows if r.marked(args.min_ms) and r.delta_pct is not None]
+    return _exit_code(args, found, [g for g in grew if args.fail_above is not None and g[1] > args.fail_above])
+
+
+def _text_runs(rows: list[RunsRow], min_ms: float) -> str:
+    if not rows:
+        return "(no zones)"
+    cells = [("change ", "A median ms (min-max)", "B median ms (min-max)", "zone")]
+    for r in rows:
+        change = "" if r.delta_pct is None else f"{r.delta_pct:+.1f}%"
+        sides = (f"{_ms(m)} ({_ms(min(v))}-{_ms(max(v))})" for m, v in ((r.median_a, r.a), (r.median_b, r.b)))
+        cells.append((change + ("*" if r.marked(min_ms) else " "), *sides, r.name))
+    widths = [max(len(row[i]) for row in cells) for i in range(3)]
+    lines = ["  ".join([*(c.rjust(w) for c, w in zip(row, widths)), row[3]]) for row in cells]
+    if any(r.marked(min_ms) for r in rows):
+        lines += ["", f"* every run of one side beats every run of the other, and the medians differ by {MIN_CHANGE_PCT:g}% or more"]
+    return "\n".join(lines)
 
 
 def _changes(args: argparse.Namespace, a: Session, b: Session) -> list[dict]:
@@ -199,13 +300,15 @@ def _changes(args: argparse.Namespace, a: Session, b: Session) -> list[dict]:
     ]  # fmt: skip
 
 
-def _grew(args: argparse.Namespace, a: Session, b: Session) -> bool:
-    """Whether a zone grew by more than ``--fail-above``, saying which."""
-    grew = [r for r in _changes(args, a, b) if r["a_ms"] >= args.min_ms and r["delta_pct"] is not None and r["delta_pct"] > args.fail_above]
-    if grew:
-        names = ", ".join(f"{r['name']} (+{r['delta_pct']:.1f}%)" for r in grew[:10])
-        print(f"{len(grew)} zone(s) grew by more than {args.fail_above:g}%: {names}", file=sys.stderr)
-    return bool(grew)
+def _grew(args: argparse.Namespace, a: Session, b: Session) -> list[tuple[str, float]]:
+    """The zones that grew by more than ``--fail-above``, if given, and by how many percent."""
+    if args.fail_above is None:
+        return []
+    return [
+        (r["name"], r["delta_pct"])
+        for r in _changes(args, a, b)
+        if r["a_ms"] >= args.min_ms and r["delta_pct"] is not None and r["delta_pct"] > args.fail_above
+    ]
 
 
 def _compare(args: argparse.Namespace, a: Session, b: Session) -> None:

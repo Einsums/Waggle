@@ -115,7 +115,7 @@ def test_report_and_diff_keep_their_output_readable_by_a_program(tmp_path, capsy
         (power("ac", "battery", (21.0, "battery")), "B went to battery power during the run, after 21 s"),
         (power("battery", "ac", (5.0, "ac")), "B went to AC power during the run, after 5.0 s"),
         (power("ac", "ac", (5.0, "battery"), (20.0, "ac")), "B changed between AC and battery power 2 times during the run"),
-        ({"low_power_mode": True}, "B was in low power mode"),
+        ({"low_power_mode": True}, "B ran in low power mode"),
         (heat("moderate"), "B reached heat level moderate, and A stayed nominal"),
         ({"other_cpu": 3.1}, "B shared the machine: other programs kept 3.1 cores busy (A: 0.4)"),
         ({"cores": {"logical": 12, "performance": 4, "efficiency": 6}}, "The number of logical cores differs: 10 and 12"),
@@ -165,7 +165,7 @@ def test_diff_takes_the_unknown_for_no_information(diff):
 def test_diff_says_what_it_could_not_check_without_warning(diff):
     code, out, _ = diff(session(None), session(extensions={"einsums.settings": {"threads": 4}}), "--strict")
     assert code == 0 and HEADING not in out
-    assert "The conditions of A are unknown" in out
+    assert "Conditions not recorded, by a Waggle from before it saved them: A." in out
     assert "einsums.settings was recorded in B only" in out
 
 

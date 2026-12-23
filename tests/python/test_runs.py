@@ -1,0 +1,217 @@
+# ----------------------------------------------------------------------------------------------
+# Copyright (c) The Einsums Developers. All rights reserved.
+# Licensed under the MIT License. See LICENSE.txt in the project root for license information.
+# ----------------------------------------------------------------------------------------------
+
+"""``waggle diff --runs``: which changes between two sets of runs are marked."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import random
+
+import pytest
+from waggle.analysis import RunsRow, chance_of_separation, separated
+from waggle.cli import main
+
+QUIET = {
+    "power": {"start": "ac", "end": "ac", "changes": []},
+    "low_power_mode": False,
+    "thermal": {"start": "nominal", "end": "nominal", "worst": "nominal"},
+    "other_cpu": 0.4,
+    "duration_s": 48.2,
+    "cores": {"logical": 10},
+    "env": {},
+}
+
+
+def run(minute, conditions=None, *, commit="a" * 40, settings=None, **zones):
+    """A session started at @p minute whose zones took the given milliseconds, one or a list per thread."""
+    threads: dict[str, dict] = {}
+    for name, times in zones.items():
+        for i, ms in enumerate(times if isinstance(times, list) else [times]):
+            node = {"name": name, "call_count": 1, "exclusive_ms": ms, "inclusive_ms": ms, "children": []}
+            threads.setdefault(str(i), {"name": f"t{i}", "children": []})["children"].append(node)
+    client = {"name": "einsums", "git_commit": commit, "git_dirty": False, "build_type": "Release"}
+    meta = {"hostname": "air", "executable": "decane", "start_time": f"2026-12-22T10:{minute:02}:00",
+            "clients": [client], "conditions": QUIET | (conditions or {})}  # fmt: skip
+    return {"format": "waggle-session", "version": 1, "label": "decane", "meta": meta, "threads": threads,
+            "extensions": {"einsums.settings": settings} if settings else {}}  # fmt: skip
+
+
+def interleaved(a_ms, b_ms, zone="gemm"):
+    """Runs of A and B in turn, with the times given."""
+    return [run(2 * i, **{zone: ms}) for i, ms in enumerate(a_ms)], [run(2 * i + 1, **{zone: ms}) for i, ms in enumerate(b_ms)]
+
+
+@pytest.fixture
+def diff(tmp_path, capsys):
+    """Run ``waggle diff --runs`` on two lists of sessions; its exit code, output and errors."""
+
+    def call(a, b, *options):
+        paths = [tmp_path / "a.json", tmp_path / "b.json"]
+        for path, sessions in zip(paths, (a, b)):
+            path.write_text(json.dumps({"sessions": sessions}))
+        code = main(["diff", *map(str, paths), "--runs", *options])
+        return code, *capsys.readouterr()
+
+    return call
+
+
+@pytest.fixture
+def rows(diff):
+    """The compared zones by name."""
+    return lambda a, b, *options: {r["name"]: r for r in json.loads(diff(a, b, "--format", "json", *options)[1])}
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "marked"),
+    [
+        ([10.0, 10.2, 10.4], [9.0, 9.1, 9.9], True),  # every B below every A
+        ([10.0, 10.2, 10.4], [10.5, 10.6, 11.0], True),  # every B above
+        ([10.0, 10.2, 10.4], [9.0, 9.1, 10.1], False),  # one overlap
+        ([10.0, 10.2, 10.4], [9.0, 9.1, 10.0], False),  # a tie is no separation
+        ([10.0, 10.01, 10.02], [10.03, 10.04, 10.05], False),  # separate, but under 1%
+        ([0.1, 0.1, 0.1], [0.5, 0.5, 0.5], False),  # under --min-ms on both sides
+        ([0.5, 0.5, 0.5], [1.5, 1.5, 1.5], True),  # over it on one
+        ([10.0], [5.0, 5.0, 5.0], False),  # one run measures no noise
+        ([10.0], [5.0], False),
+        ([9.01e3, 6.63e3, 6.67e3], [6.52e3, 6.15e3, 6.23e3], True),  # a cold first run, as F12's was
+    ],
+)
+def test_a_change_is_marked_when_the_runs_separate_and_it_matters(rows, a, b, marked):
+    assert rows(*interleaved(a, b))["gemm"]["significant"] is marked
+
+
+def test_a_cold_first_run_moves_neither_the_median_nor_the_verdict(rows):
+    row = rows(*interleaved([9010.0, 6630.0, 6670.0], [6520.0, 6150.0, 6230.0]))["gemm"]
+    assert (row["a_ms"], row["a_min_ms"], row["a_max_ms"]) == (6670.0, 6630.0, 9010.0)
+    assert row["b_ms"] == 6230.0 and row["delta_pct"] == pytest.approx(-6.6, abs=0.01)
+
+
+def test_a_zone_missing_from_a_run_took_no_time_in_it(rows, diff):
+    a = [run(0, gemm=5.0, sort=4.0), run(2, gemm=5.0), run(4, gemm=5.0, sort=4.0)]
+    b = [run(1, gemm=5.0, sort=8.0, new=3.0), run(3, gemm=5.0, sort=8.0, new=3.0), run(5, gemm=5.0, sort=8.0, new=3.0)]
+    found = rows(a, b)
+    assert found["sort"]["a_min_ms"] == 0.0 and found["sort"]["a_ms"] == 4.0 and found["sort"]["significant"]
+    # A zone only one side has is a change, but no percentage says how large.
+    assert found["new"]["significant"] and found["new"]["delta_pct"] is None
+    code, _, err = diff(a, b, "--fail-above", "10")
+    assert code == 1 and "sort (+100.0%)" in err and "new" not in err
+
+
+def test_a_run_counts_a_zone_over_all_its_threads(rows):
+    a = [run(i, gemm=[2.0, 3.0]) for i in (0, 2)]
+    b = [run(i, gemm=[4.0, 6.0]) for i in (1, 3)]
+    assert (rows(a, b)["gemm"]["a_ms"], rows(a, b)["gemm"]["b_ms"]) == (5.0, 10.0)
+
+
+@pytest.mark.parametrize(("runs", "chance"), [(2, 0.333), (3, 0.1), (4, 0.0286), (5, 0.00794), (7, 0.000583)])
+def test_the_chance_of_a_false_mark_is_the_one_the_guide_gives(runs, chance):
+    assert chance_of_separation(runs, runs) == pytest.approx(chance, rel=0.01)
+
+
+@pytest.mark.parametrize(("runs_a", "runs_b"), [(2, 2), (3, 3), (4, 4), (2, 5)])
+def test_runs_of_one_program_separate_as_often_as_said(runs_a, runs_b):
+    rng = random.Random(20261223)
+    draws = 20000
+    # Wide and skewed, as times are, so that the 1% floor removes next to none.
+    rows = [RunsRow("z", *([rng.lognormvariate(3, 0.5) for _ in range(n)] for n in (runs_a, runs_b))) for _ in range(draws)]
+    chance = chance_of_separation(runs_a, runs_b)
+    sigma = (chance * (1 - chance) / draws) ** 0.5
+    assert sum(separated(r.a, r.b) for r in rows) / draws == pytest.approx(chance, abs=4 * sigma)
+    assert sum(r.marked(1.0) for r in rows) / draws == pytest.approx(chance, abs=0.02 * chance + 4 * sigma)
+
+
+def test_the_text_gives_medians_ranges_and_the_chance_figure(diff):
+    a = [run(2 * i, gemm=ms, tiny=0.01) for i, ms in enumerate((418.2, 411.0, 429.3))]
+    b = [run(2 * i + 1, gemm=ms, tiny=0.01) for i, ms in enumerate((184.1, 181.3, 190.2))]
+    code, out, err = diff(a, b)
+    lines = out.splitlines()
+    assert code == 0 and err == ""
+    assert lines[0].endswith("a.json, 3 runs") and lines[1].endswith("b.json, 3 runs, interleaved with A's")
+    assert "1 zone(s) of at least 1 ms compared; chance alone would mark up to about 0.1 of them." in lines
+    assert "-56.0%*    418.2 (411.0-429.3)    184.1 (181.3-190.2)  gemm" in lines
+    assert "every run of one side beats every run of the other" in lines[-1]
+    # No mark, no explanation of one.
+    assert "beats" not in diff(*interleaved([5.0, 6.0], [5.5, 6.5]))[1]
+
+
+def test_a_single_run_is_compared_without_marks_and_cannot_pass_a_check(diff):
+    code, out, _ = diff(*interleaved([10.0], [20.0, 20.0]))
+    assert code == 0 and "none is marked, as a single run has no measure of noise" in out and "+100.0%" in out and "*" not in out
+    with pytest.raises(SystemExit, match="at least two runs on each side; only one in A"):
+        diff(*interleaved([10.0], [20.0, 20.0]), "--fail-above", "5")
+
+
+def test_fail_above_takes_only_marked_growth(diff):
+    grew = interleaved([10.0, 10.1, 10.2], [12.0, 12.1, 12.2])
+    assert diff(*grew, "--fail-above", "10")[0] == 1
+    assert diff(*grew, "--fail-above", "30")[0] == 0
+    overlapping = interleaved([10.0, 10.1, 12.1], [12.0, 12.1, 12.2])
+    assert diff(*overlapping, "--fail-above", "10")[0] == 0
+    faster = interleaved([12.0, 12.1, 12.2], [10.0, 10.1, 10.2])
+    assert diff(*faster, "--fail-above", "10")[0] == 0
+
+
+def test_runs_that_did_not_take_turns_are_pointed_out(diff):
+    first = [run(i, gemm=5.0) for i in range(3)]
+    second = [run(10 + i, gemm=5.0) for i in range(3)]
+    code, out, _ = diff(first, second, "--strict")
+    assert code == 0 and "Every A run came before every B run" in out and "interleaved with" not in out
+    assert "Every B run came before every A run" in diff(second, first)[1]
+    # Nothing is said of an order that is not known.
+    first[0]["meta"]["start_time"] = ""
+    out = diff(first, second)[1]
+    assert "came before" not in out and "interleaved with" not in out
+
+
+def test_warnings_say_which_runs_they_are_about(diff):
+    battery = {"power": {"start": "battery", "end": "battery", "changes": []}}
+    unplugged = {"power": {"start": "ac", "end": "battery", "changes": [[21.0, "battery"]]}}
+    hot = {"thermal": {"start": "nominal", "end": "heavy", "worst": "heavy"}}
+    a = [run(0, battery, gemm=5.0), run(2, battery, gemm=5.0), run(4, battery, gemm=5.0)]
+    b = [run(1, {"other_cpu": 3.1}, gemm=5.0), run(3, unplugged | hot, gemm=5.0), run(5, {"other_cpu": 1.5}, gemm=5.0)]
+    code, out, _ = diff(a, b, "--strict")
+    assert code == 1
+    assert out.split("These runs may not be comparable:\n")[1].split("\n\n")[0].splitlines() == [
+        "  All 3 runs of A ran on battery",
+        "  Run 2 of B went to battery power during the run, after 21 s",
+        "  Run 2 of B reached heat level heavy, and other runs stayed nominal",
+        "  Runs 1 and 3 of B shared the machine: other programs kept up to 3.1 cores busy (A: up to 0.4)",
+    ]
+
+
+def test_a_side_that_mixes_commits_or_settings_is_warned_of(diff):
+    # As when a file from an earlier experiment is appended to.
+    a = [run(0, gemm=5.0, commit="c" * 40, settings={"threads": 8}), run(2, gemm=5.0, settings={"threads": 4})]
+    b = [run(1, gemm=5.0, settings={"threads": 4}), run(3, gemm=5.0, settings={"threads": 4})]
+    code, out, _ = diff(a, b, "--strict")
+    assert code == 1
+    assert "The runs of A are of different commits of einsums: ccccccccc, aaaaaaaaa" in out
+    assert "einsums.settings differs: threads 8, 4 (A) and 4 (B)" in out
+    # One commit a side is what a comparison is for.
+    code, out, _ = diff([run(i, gemm=5.0, commit="c" * 40) for i in (0, 2)], [run(i, gemm=5.0) for i in (1, 3)], "--strict")
+    assert code == 0 and "Commits of einsums: ccccccccc and aaaaaaaaa" in out
+
+
+def test_csv_and_json_hold_only_the_table(diff):
+    sets = interleaved([10.0, 10.1], [12.0, 12.1])
+    _, out, err = diff(*sets, "--format", "csv")
+    [row] = csv.DictReader(io.StringIO(out))
+    assert row["name"] == "gemm" and row["significant"] == "True" and "chance alone" in err
+
+
+@pytest.mark.parametrize("options", [("--sessions", "0", "1"), ("--cpu",)])
+def test_options_for_a_pair_are_refused(diff, options):
+    with pytest.raises(SystemExit, match="--runs"):
+        diff(*interleaved([10.0, 10.1], [12.0, 12.1]), *options)
+
+
+def test_runs_need_a_file_for_each_side(tmp_path):
+    path = tmp_path / "a.json"
+    path.write_text(json.dumps({"sessions": [run(0, gemm=5.0), run(1, gemm=5.0)]}))
+    with pytest.raises(SystemExit, match="two files"):
+        main(["diff", str(path), "--runs"])
