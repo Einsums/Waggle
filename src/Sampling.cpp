@@ -609,6 +609,7 @@ constexpr uint8_t kStabObjectFile = 0x66;
 struct Module {
     std::string                                  path;
     std::string                                  uuid;     ///< LC_UUID in hexadecimal, empty if none
+    char const                                  *arch{""}; ///< the slice that was loaded, as atos names it
     uintptr_t                                    slide{0}; ///< runtime address less file address
     uintptr_t                                    header{0};
     bool                                         shared_cache{false};
@@ -629,6 +630,19 @@ auto has_debug_map(uintptr_t slide, symtab_command const &symtab, segment_comman
     return false;
 }
 
+/// The name atos has for the slice @p header is of; empty for one it does not know. A library in the
+/// shared cache is laid out differently for each, and arm64 programs run its arm64e slice.
+auto arch_name(mach_header_64 const &header) -> char const * {
+    auto const subtype = header.cpusubtype & ~static_cast<cpu_subtype_t>(CPU_SUBTYPE_MASK);
+    if (header.cputype == CPU_TYPE_ARM64) {
+        return subtype == CPU_SUBTYPE_ARM64E ? "arm64e" : "arm64";
+    }
+    if (header.cputype == CPU_TYPE_X86_64) {
+        return subtype == CPU_SUBTYPE_X86_64_H ? "x86_64h" : "x86_64";
+    }
+    return "";
+}
+
 /// The images dyld has loaded now, with their executable segments.
 auto loaded_modules(bool want_debug_map) -> std::vector<Module> {
     std::vector<Module> modules;
@@ -640,6 +654,7 @@ auto loaded_modules(bool want_debug_map) -> std::vector<Module> {
             continue;
         }
         Module                    module{.path         = name,
+                                         .arch         = arch_name(*header),
                                          .slide        = static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(i)),
                                          .header       = reinterpret_cast<uintptr_t>(header),
                                          .shared_cache = (header->flags & kDylibInCache) != 0};
@@ -733,10 +748,11 @@ auto module_map_json() -> std::string {
     // file on disk, if any, is not what ran.
     std::string out = "[";
     for (auto const &module : loaded_modules(false)) {
-        out += fmt::format(R"({}{{"path": "{}", "build_id": "{}", "size": 0, "mtime_ns": 0, "base": "0x{:x}", "image": "0x{:x}", )"
-                           R"("shared_cache": {}, "ranges": [)",
-                           out.size() > 1 ? ", " : "", detail::json_escape(module.path), module.uuid, module.slide, module.header,
-                           module.shared_cache ? "true" : "false");
+        out += fmt::format(
+            R"({}{{"path": "{}", "build_id": "{}", "arch": "{}", "size": 0, "mtime_ns": 0, "base": "0x{:x}", "image": "0x{:x}", )"
+            R"("shared_cache": {}, "ranges": [)",
+            out.size() > 1 ? ", " : "", detail::json_escape(module.path), module.uuid, module.arch, module.slide, module.header,
+            module.shared_cache ? "true" : "false");
         for (std::size_t i = 0; i < module.ranges.size(); ++i) {
             out += fmt::format(R"({}["0x{:x}", "0x{:x}"])", i > 0 ? ", " : "", module.ranges[i].first, module.ranges[i].second);
         }

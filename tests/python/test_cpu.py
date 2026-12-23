@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import importlib.util
 import json
 import os
@@ -324,6 +325,37 @@ def test_a_mach_o_module_goes_to_the_symbolizer_that_can_read_its_lines(tmp_path
     tools.clear()
     assert symbolize.tool_for(dict(module, shared_cache=True)) is None
     assert "only atos" in symbolize._no_tool(dict(module, shared_cache=True))
+
+
+def test_atos_is_asked_for_the_slice_that_ran(monkeypatch):
+    monkeypatch.setattr(symbolize.shutil, "which", lambda name: "/usr/bin/atos" if name == "atos" else None)
+    monkeypatch.setattr(symbolize.platform, "machine", lambda: "arm64")
+    module = {"path": "/p/prog", "base": "0x0", "image": "0x100000000"}
+
+    def arch(**fields):
+        args = symbolize.tool_for(module | fields).args
+        return args[args.index("-arch") + 1] if "-arch" in args else None
+
+    assert arch(arch="x86_64") == "x86_64" and arch(arch="arm64e", shared_cache=True) == "arm64e"
+    # A session from before the slice was recorded: Apple silicon runs the shared cache's arm64e one.
+    assert arch(shared_cache=True) == "arm64e" and arch() is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads the macOS shared cache")
+@pytest.mark.parametrize("function", ["mach_absolute_time", "madvise", "getpid"])
+def test_a_system_function_gets_its_own_name(function):
+    # Its library is in the shared cache once per architecture, laid out differently, and atos reads
+    # the wrong one unless told.
+    libc = ctypes.CDLL(None)
+    libc._dyld_get_image_name.restype = ctypes.c_char_p
+    libc._dyld_get_image_header.restype = ctypes.c_void_p
+    libc._dyld_get_image_vmaddr_slide.restype = ctypes.c_ssize_t
+    path = "/usr/lib/system/libsystem_kernel.dylib"
+    index = next(i for i in range(libc._dyld_image_count()) if libc._dyld_get_image_name(i).decode() == path)
+    address = ctypes.cast(getattr(libc, function), ctypes.c_void_p).value + 4
+    module = {"path": path, "build_id": "", "base": hex(libc._dyld_get_image_vmaddr_slide(index)), "shared_cache": True,
+              "image": hex(libc._dyld_get_image_header(index)), "ranges": [[hex(address), hex(address + 4)]]}  # fmt: skip
+    assert symbolize.symbolize([module], [address]).locations[address].function.lstrip("_") == function
 
 
 ATOS_OUTPUT = """std::__1::vector<int>::begin() const (in prog) (/inc/c++/v1/vector.h:354)

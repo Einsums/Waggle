@@ -30,6 +30,7 @@ line in it (``Contract.cpp:212`` in ``pack_b``). Both are kept.
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -161,6 +162,15 @@ def _is_mach(module: dict[str, Any]) -> bool:
     return "image" in module
 
 
+def _arch(module: dict[str, Any]) -> str:
+    """The slice of a macOS @p module that ran, empty if not known. A session from before it was
+    recorded still says which libraries came from the shared cache, and Apple silicon runs that
+    one's arm64e slice, where atos would read the arm64 one and name other functions."""
+    if arch := module.get("arch", ""):
+        return arch
+    return "arm64e" if module.get("shared_cache") and platform.machine() == "arm64" else ""
+
+
 def tool_for(module: dict[str, Any]) -> Tool | None:
     """The symbolizer that can read @p module's lines, as the module docstring says; None if none is on the path."""
     if not _is_mach(module):
@@ -172,7 +182,8 @@ def tool_for(module: dict[str, Any]) -> Tool | None:
         # Addresses are the image's own; -l gives where the image starts in them, the header's
         # address less the slide, which also finds an image in the shared cache.
         load = int(module.get("image", "0x0"), 16) - int(module.get("base", "0x0"), 16)
-        return Tool(atos, ("-fullPath", "-i", "-l", f"{load:#x}", "-o"), "atos")
+        slice_ran = ("-arch", arch) if (arch := _arch(module)) else ()
+        return Tool(atos, (*slice_ran, "-fullPath", "-i", "-l", f"{load:#x}", "-o"), "atos")
     if llvm and not module.get("shared_cache"):
         return Tool(llvm, ("--output-style=GNU", "--addresses", "--functions=linkage", "--demangle", "--inlines", "--obj"), "gnu")
     return None

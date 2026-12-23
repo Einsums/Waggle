@@ -141,6 +141,10 @@ def main() -> None:
         check(a + b >= 400, f"only {a + b} samples in 2 s at 997 Hz")
         check(0.68 < a / (a + b) < 0.82, f"saved_a has {a / (a + b):.3f} of the samples, not about 0.75")
         check(zones["saved_a"]["calls"] > 0, "the summary joins the profile's calls")
+        if sys.platform == "darwin":
+            modules = json.loads(saved.read_text())["extensions"]["cpu"]["modules"]
+            unknown = [m["path"] for m in modules if not m.get("arch")]
+            check(bool(modules) and not unknown, f"no architecture for {unknown[:3]}")
         check_hot_line(program, Path(tmp))
         check_caller_lines(program, Path(tmp))
         check_live(program)
