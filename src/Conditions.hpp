@@ -43,6 +43,10 @@ struct ConditionsReading {
 /// platform says that heat held the machine back, not how much.
 inline constexpr int kThermalThrottled = 5;
 
+/// The machine's processors that are online, whether or not this process may run on them: on Linux
+/// std::thread::hardware_concurrency counts only those it may.
+WAGGLE_EXPORT auto machine_cores() -> unsigned;
+
 /// Linux's readings, from the files it gives them in. Built everywhere, so that the tests can read
 /// made-up ones on any machine.
 namespace linux_conditions {

@@ -311,6 +311,15 @@ auto read_conditions() -> ConditionsReading {
     return reading;
 }
 
+auto machine_cores() -> unsigned {
+#ifndef _WIN32
+    if (long const online = sysconf(_SC_NPROCESSORS_ONLN); online > 0) {
+        return static_cast<unsigned>(online);
+    }
+#endif
+    return std::max(1U, std::thread::hardware_concurrency());
+}
+
 RunConditions::RunConditions() : _cores(cores_json()), _env(env_json()) {
 }
 
@@ -363,8 +372,8 @@ auto RunConditions::other_cpu() const -> std::optional<double> {
         return std::nullopt;
     }
     // The machine's count moves in ticks and this process's does not, so a quiet machine can come
-    // out just below zero.
-    return std::max(0.0, (_machine_busy_s - _own_busy_s) / _shared_s);
+    // out just below zero, and a full one just above the cores it has.
+    return std::clamp((_machine_busy_s - _own_busy_s) / _shared_s, 0.0, static_cast<double>(machine_cores()));
 }
 
 auto RunConditions::json() const -> std::string {

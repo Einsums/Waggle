@@ -138,6 +138,14 @@ TEST_CASE("Other programs' CPU use leaves out this one's, and survives the count
     quiet.add(last);
     CHECK(quiet.other_cpu() == 0.0);
 
+    // Nor more than the whole machine, when it is full and its ticks run ahead.
+    RunConditions full;
+    full.add(first);
+    last.machine_busy = machine_cores() * 1000 + 2; // hundredths of a second, over 10 s
+    last.own_busy_s   = 0.0;
+    full.add(last);
+    CHECK(full.other_cpu() == static_cast<double>(machine_cores()));
+
     // Too short for 10 ms ticks to say anything.
     RunConditions brief;
     brief.add(first);
@@ -327,5 +335,5 @@ TEST_CASE("Another process keeping a core busy counts as one", "[conditions]") {
     REQUIRE(run.other_cpu());
     // Only from below: what else the machine is doing is not the test's to say.
     CHECK(*run.other_cpu() > 0.7);
-    CHECK(*run.other_cpu() <= std::thread::hardware_concurrency());
+    CHECK(*run.other_cpu() <= machine_cores());
 }
