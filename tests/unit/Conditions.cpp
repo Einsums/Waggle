@@ -14,6 +14,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -242,7 +243,22 @@ TEST_CASE("The machine's own state is one of the known ones", "[conditions]") {
 #endif
     CHECK(reading.machine_busy);
     REQUIRE(reading.own_busy_s);
-    CHECK(*reading.own_busy_s > 0);
+}
+
+TEST_CASE("Work this process does counts as its own", "[conditions]") {
+    auto const before = read_conditions();
+    REQUIRE(before.own_busy_s);
+    // Until it shows, as Windows counts in clock interrupts, some 16 ms apart, and a process may
+    // have none yet.
+    auto const            deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::optional<double> own;
+    do {
+        for (unsigned volatile i = 0; i < 1'000'000; i = i + 1) {
+        }
+        own = read_conditions().own_busy_s;
+        REQUIRE(own);
+    } while (*own < *before.own_busy_s + 0.1 && std::chrono::steady_clock::now() < deadline);
+    CHECK(*own >= *before.own_busy_s + 0.1);
 }
 
 #ifndef _WIN32
