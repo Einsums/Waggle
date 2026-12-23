@@ -20,11 +20,14 @@ import re
 import shutil
 import subprocess
 from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
+from statistics import median
 from typing import Any
 
 from . import elf, machine, macho
 from .findings import zone_findings
-from .analysis import aggregate_flat, numeric_annotation
+from .analysis import RunSets, aggregate_flat, numeric_annotation
 from .session import Session
 from .symbolize import Location, Result, own_lines, symbolize
 
@@ -468,34 +471,41 @@ def _noise_pct(node_a: Any, node_b: Any) -> float | None:
     return round(300.0 * (node_a.stddev_ms**2 + node_b.stddev_ms**2) ** 0.5 / mean_a, 1)
 
 
+#: What the CPU section compares: each figure's name, and where a zone of the summary has it.
+_FIGURES = (("samples_pct", lambda z: z.get("samples_pct")),
+            ("gflops", lambda z: (z.get("compute") or {}).get("gflops")),
+            ("peak_pct", lambda z: (z.get("compute") or {}).get("peak_pct")),
+            ("gbs", lambda z: (z.get("memory") or {}).get("gbs")),
+            ("byte_efficiency", lambda z: (z.get("memory") or {}).get("byte_efficiency")),
+            ("redundant_flops", lambda z: (z.get("compute") or {}).get("redundant_flops")),
+            ("gap_to_ideal", lambda z: z.get("gap_to_ideal")))  # fmt: skip
+
+
+def _figures(zone: dict[str, Any], node: Any) -> dict[str, float]:
+    """The figures @p zone of a summary has, after its mean time per call from its profile @p node,
+    as a change reads "time 0.53 to 0.20 ms"."""
+    figures = {"time_ms": round(node.exclusive_ms / node.call_count, 6)} if node is not None and node.call_count else {}
+    return figures | {name: value for name, get in _FIGURES if (value := get(zone)) is not None}
+
+
+def _flat(session: Session) -> dict[str, Any]:
+    """The session's zones by name, over every thread."""
+    return {n.name: n for n in aggregate_flat(session.snapshot.all_roots())} if session.snapshot else {}
+
+
 def cpu_diff(a: Session, b: Session, machine_file: str | None = None) -> list[dict[str, Any]]:
     """Each zone's CPU numbers in session @p a and in @p b, matched by name, with how much each
     changed and whether by more than the spread between the zone's own calls."""
     sa, sb = summary(a, symbols=False, machine_file=machine_file), summary(b, symbols=False, machine_file=machine_file)
-    flat_a, flat_b = (
-        {n.name: n for n in aggregate_flat([c for t in s.snapshot.threads.values() for c in t.children])} if s.snapshot else {}
-        for s in (a, b)
-    )
+    flat_a, flat_b = _flat(a), _flat(b)
     zones_a, zones_b = {z["name"]: z for z in sa["zones"]}, {z["name"]: z for z in sb["zones"]}
-    metrics = (("time_ms", lambda z: z.get("_mean_ms")),
-               ("samples_pct", lambda z: z.get("samples_pct")),
-               ("gflops", lambda z: (z.get("compute") or {}).get("gflops")),
-               ("peak_pct", lambda z: (z.get("compute") or {}).get("peak_pct")),
-               ("gbs", lambda z: (z.get("memory") or {}).get("gbs")),
-               ("byte_efficiency", lambda z: (z.get("memory") or {}).get("byte_efficiency")),
-               ("redundant_flops", lambda z: (z.get("compute") or {}).get("redundant_flops")),
-               ("gap_to_ideal", lambda z: z.get("gap_to_ideal")))  # fmt: skip
     rows = []
     for name in [n for n in zones_a if n in zones_b]:
-        za, zb = dict(zones_a[name]), dict(zones_b[name])
-        # Mean time per call, beside the rates, as a change reads "time 0.53 to 0.20 ms".
-        for zone, flat in ((za, flat_a), (zb, flat_b)):
-            if (node := flat.get(name)) is not None and node.call_count:
-                zone["_mean_ms"] = round(node.exclusive_ms / node.call_count, 6)
+        za, zb = zones_a[name], zones_b[name]
+        figures_b = _figures(zb, flat_b.get(name))
         noise = _noise_pct(flat_a.get(name), flat_b.get(name))
-        for metric, get in metrics:
-            va, vb = get(za), get(zb)
-            if va is None or vb is None:
+        for metric, va in _figures(za, flat_a.get(name)).items():
+            if (vb := figures_b.get(metric)) is None:
                 continue
             change = round(100.0 * (vb - va) / va, 1) if va else None
             row = {"name": name, "metric": metric, "a": va, "b": vb, "change_pct": change}
@@ -507,6 +517,65 @@ def cpu_diff(a: Session, b: Session, machine_file: str | None = None) -> list[di
                 row["noise_pct"] = noise
             row["significant"] = change is not None and row["noise_pct"] is not None and abs(change) > row["noise_pct"]
             rows.append(row)
+    return rows
+
+
+def has_cpu_data(session: Session) -> bool:
+    """Whether summary() has something to say about @p session."""
+    try:
+        summary(session, symbols=False)
+    except SystemExit:
+        return False
+    return True
+
+
+@dataclass
+class CpuRunsRow(RunSets):
+    """One CPU figure of a zone, in each run that has it."""
+
+    metric: str
+    zone_ms: float  # the time the figure is measured over: the larger of the two sides' medians
+    runs_a: int  # how many runs there are, with the figure or without
+    runs_b: int
+
+    @property
+    def complete(self) -> bool:
+        return len(self.a) == self.runs_a and len(self.b) == self.runs_b
+
+    def large_enough(self, min_ms: float) -> bool:
+        return self.zone_ms >= min_ms
+
+    def marked(self, min_ms: float) -> bool:
+        """As for times, but never where a run lacks the figure: what it would have been is not
+        known, so neither is whether the runs separate."""
+        return self.complete and super().marked(min_ms)
+
+
+def cpu_diff_runs(a: Sequence[Session], b: Sequence[Session], machine_file: str | None = None) -> list[CpuRunsRow]:
+    """Each zone's CPU figures over two sets of runs, for the zones with CPU data on both sides, in
+    the order the summaries rank them."""
+
+    def read(session: Session) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool]:
+        data = summary(session, symbols=False, machine_file=machine_file)
+        return {z["name"]: z for z in data["zones"]}, _flat(session), _inclusive_totals(session), data["sampling"] is not None
+
+    sides = [[read(s) for s in side] for side in (a, b)]
+    names_a, names_b = (dict.fromkeys(name for zones, *_ in side for name in zones) for side in sides)
+    rows = []
+    for name in [n for n in names_a if n in names_b]:
+        figures: list[list[dict[str, float]]] = []
+        own_ms, whole_ms = 0.0, 0.0
+        for side in sides:
+            # A sampled run without a sample in the zone did measure its share: none.
+            figures.append([({"samples_pct": 0.0} if sampled else {}) | _figures(zones.get(name, {}), flat.get(name)) for zones, flat, _, sampled in side])
+            own_ms = max(own_ms, median(flat[name].exclusive_ms if name in flat else 0.0 for _, flat, *_ in side))
+            whole_ms = max(whole_ms, median(inclusive[name][0] if name in inclusive else 0.0 for _, _, inclusive, _ in side))
+        for metric in ("time_ms", *(m for m, _ in _FIGURES)):
+            va, vb = ([run[metric] for run in side if metric in run] for side in figures)
+            if va and vb:
+                # The counters behind every rate include the zone's children, so its whole time counts.
+                zone_ms = own_ms if metric in ("time_ms", "samples_pct") else whole_ms
+                rows.append(CpuRunsRow(name, va, vb, metric, zone_ms, len(a), len(b)))
     return rows
 
 

@@ -119,12 +119,28 @@ If one side's runs all came before the other's, ``waggle diff`` says so, as a ma
 That does not fail ``--strict``, since a saved baseline is always older.
 ``--fail-above PCT`` with ``--runs`` fails only for a zone that is marked and whose median grew by more than ``PCT`` percent; it needs two or more runs on each side.
 
-When both sessions were recorded with a CPU source (``sampling``, ``roofline`` or ``numa``), the text output adds a CPU section: each zone's time per call, share of the samples, FLOP rate and share of peak, bandwidth, byte efficiency, redundant FLOPs and gap to ideal, before and after.
+When every run was recorded with a CPU source, the CPU section described next follows the same rule: each figure has one value per run, then a median, a range and a mark, with its own line on what chance alone would mark.
+
+.. code-block:: text
+
+    CPU, zone by zone: 4 figure(s) of zones of at least 1 ms compared; chance alone would mark up to about 0.032 of them.
+
+     change    A median (min-max)   B median (min-max)  metric           zone
+     -56.0%*   4.182 (4.11-4.293)  1.841 (1.813-1.902)  time_ms          packed_gemm
+    +127.2%*  52.61 (51.25-53.53)  119.5 (115.7-121.3)  gflops           packed_gemm
+      +3.3%      6.12 (5.81-6.64)      6.32 (5.9-6.73)  time_ms          sort
+      -3.2%    0.98 (0.904-1.033)  0.949 (0.892-1.017)  gflops           sort
+
+``--min-ms`` is held against the zone's own time for its time per call and share of the samples, and against its time with its children for the rest, as the counters behind those include the children.
+A figure that some runs lack is shown with how many have it, and never marked.
+If only some runs have CPU data, ``waggle diff`` says which do not and leaves the section out.
+
+When two sessions are compared and both were recorded with a CPU source (``sampling``, ``roofline`` or ``numa``), the text output adds a CPU section: each zone's time per call, share of the samples, FLOP rate and share of peak, bandwidth, byte efficiency, redundant FLOPs and gap to ideal, before and after.
 Each change is set against the spread between the zone's own calls, three times the combined standard deviation of its per-call times in the two runs, as the GPU diff does, and one larger is marked ``*``.
 A zone called fewer than twice in either run has no spread, so those changes are never marked.
 A share of samples is set against the uncertainty of the sample counts instead, however many calls there were.
-The spread is what varied inside each run, not from one run to the next: a run slowed as a whole, by heat or by another program, can still be marked, so compare several runs with ``--runs`` before relying on a small change (the CPU section itself compares two sessions only).
-``--cpu`` gives that section alone, in any ``--format``.
+The spread is what varied inside each run, not from one run to the next: a run slowed as a whole, by heat or by another program, can still be marked, so compare several runs with ``--runs`` before relying on a small change.
+``--cpu`` gives the CPU section alone, in any ``--format``, with ``--runs`` or without.
 
 Recording a live stream
 =======================

@@ -376,8 +376,8 @@ def chance_of_separation(runs_a: int, runs_b: int) -> float:
 
 
 @dataclass
-class RunsRow:
-    """One zone over two sets of runs: its exclusive time in each run, 0 in one without it."""
+class RunSets:
+    """One figure of a zone over two sets of runs: its value in each run."""
 
     name: str
     a: list[float]
@@ -392,16 +392,17 @@ class RunsRow:
         return median(self.b)
 
     @property
-    def delta_ms(self) -> float:
+    def delta(self) -> float:
         return self.median_b - self.median_a
 
     @property
     def delta_pct(self) -> float | None:
-        """The change from A's median, None where the zone took no time there."""
-        return self.delta_ms / self.median_a * 100.0 if self.median_a > 0 else None
+        """The change from A's median, None where that is 0."""
+        return self.delta / self.median_a * 100.0 if self.median_a > 0 else None
 
     def large_enough(self, min_ms: float) -> bool:
-        return max(self.median_a, self.median_b) >= min_ms
+        """Whether the zone takes at least @p min_ms on one side."""
+        raise NotImplementedError
 
     def marked(self, min_ms: float) -> bool:
         """Whether the change holds up across the runs, and matters."""
@@ -409,12 +410,20 @@ class RunsRow:
         return self.large_enough(min_ms) and separated(self.a, self.b) and (pct is None or abs(pct) >= MIN_CHANGE_PCT)
 
 
+@dataclass
+class RunsRow(RunSets):
+    """A zone's exclusive time in each run, 0 in one without it."""
+
+    def large_enough(self, min_ms: float) -> bool:
+        return max(self.median_a, self.median_b) >= min_ms
+
+
 def compare_runs(a: Sequence[ProfileSnapshot], b: Sequence[ProfileSnapshot]) -> list[RunsRow]:
     """Every zone of two sets of runs, largest change between medians first."""
     flat_a, flat_b = ([{n.name: n.exclusive_ms for n in aggregate_flat(s.all_roots())} for s in side] for side in (a, b))
     names = {name for run in (*flat_a, *flat_b) for name in run}
     rows = [RunsRow(name, [r.get(name, 0.0) for r in flat_a], [r.get(name, 0.0) for r in flat_b]) for name in names]
-    rows.sort(key=lambda r: (-abs(r.delta_ms), r.name))
+    rows.sort(key=lambda r: (-abs(r.delta), r.name))
     return rows
 
 

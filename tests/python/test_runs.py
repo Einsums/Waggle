@@ -3,7 +3,8 @@
 # Licensed under the MIT License. See LICENSE.txt in the project root for license information.
 # ----------------------------------------------------------------------------------------------
 
-"""``waggle diff --runs``: which changes between two sets of runs are marked."""
+"""``waggle diff --runs``: which changes between two sets of runs are marked, in the times and in
+the CPU section."""
 
 from __future__ import annotations
 
@@ -204,10 +205,9 @@ def test_csv_and_json_hold_only_the_table(diff):
     assert row["name"] == "gemm" and row["significant"] == "True" and "chance alone" in err
 
 
-@pytest.mark.parametrize("options", [("--sessions", "0", "1"), ("--cpu",)])
-def test_options_for_a_pair_are_refused(diff, options):
+def test_sessions_cannot_be_picked_too(diff):
     with pytest.raises(SystemExit, match="--runs"):
-        diff(*interleaved([10.0, 10.1], [12.0, 12.1]), *options)
+        diff(*interleaved([10.0, 10.1], [12.0, 12.1]), "--sessions", "0", "1")
 
 
 def test_runs_need_a_file_for_each_side(tmp_path):
@@ -215,3 +215,122 @@ def test_runs_need_a_file_for_each_side(tmp_path):
     path.write_text(json.dumps({"sessions": [run(0, gemm=5.0), run(1, gemm=5.0)]}))
     with pytest.raises(SystemExit, match="two files"):
         main(["diff", str(path), "--runs"])
+
+
+# ---- The CPU section -------------------------------------------------------------------------
+
+
+def counted(minute, ms, *, gflop=1.0, calls=1, own_ms=None, name="gemm", samples=None):
+    """A run with one zone of @p ms that did @p gflop billion FLOPs, and with samples if given: how
+    many fell in the zone, of 1000."""
+    session = run(minute, **{name: ms})
+    [node] = session["threads"]["0"]["children"]
+    node.update(call_count=calls, exclusive_ms=ms if own_ms is None else own_ms)
+    if gflop is not None:
+        node["counters"] = {"fp64_flops": {"total": int(gflop * 1e9)}}
+    if samples is not None:
+        zones = [{"thread": 0, "path": [name], "samples": samples, "addresses": {"0x10": samples}}] if samples else []
+        session["extensions"]["cpu"] = {
+            "schema": "waggle.cpu/1",
+            "sampling": {"event": "cycles", "rate_hz": 997, "threads": 1, "samples": 1000, "lost": 0},
+            "zones": zones,
+            "no_zone": {"samples": 1000 - samples, "addresses": {"0x99": 1000 - samples}},
+        }
+    return session
+
+
+@pytest.fixture
+def figures(diff):
+    """The CPU figures by zone and metric."""
+    return lambda a, b, *options: {
+        (r["name"], r["metric"]): r for r in json.loads(diff(a, b, "--cpu", "--format", "json", *options)[1])
+    }
+
+
+def in_turn(a, b, **common):
+    """Runs of A and B in turn, each given as the arguments of counted()."""
+    return [counted(2 * i, **common | r) for i, r in enumerate(a)], [counted(2 * i + 1, **common | r) for i, r in enumerate(b)]
+
+
+def test_a_cpu_figure_has_one_value_a_run_and_is_marked_when_they_separate(figures):
+    # A cold first run of A, and still every B run beats every A run: 1 GFLOP in 200 to 400 ms, then in 100 to 125.
+    found = figures(*in_turn([{"ms": 400.0}, {"ms": 200.0}, {"ms": 250.0}], [{"ms": 125.0}, {"ms": 100.0}, {"ms": 100.0}], calls=10))
+    rate, time = found["gemm", "gflops"], found["gemm", "time_ms"]
+    assert (rate["a"], rate["a_min"], rate["a_max"], rate["b"]) == (4.0, 2.5, 5.0, 10.0)
+    assert rate["change_pct"] == pytest.approx(150.0) and rate["significant"]
+    assert (time["a"], time["b"]) == (25.0, 10.0) and time["significant"]  # per call
+    # One overlap withholds the marks, though the calls of a run have no spread.
+    found = figures(*in_turn([{"ms": 400.0}, {"ms": 200.0}, {"ms": 250.0}], [{"ms": 210.0}, {"ms": 100.0}, {"ms": 100.0}]))
+    assert not any(r["significant"] for r in found.values())
+
+
+def test_a_change_that_a_pair_of_runs_would_mark_can_be_noise_between_runs(diff, figures, tmp_path):
+    # Each run's calls are alike, so a pair of runs marks any change; the runs themselves vary.
+    a, b = in_turn([{"ms": 100.0}, {"ms": 120.0}, {"ms": 110.0}], [{"ms": 121.0}, {"ms": 101.0}, {"ms": 119.0}], calls=10)
+    assert not figures(a, b)["gemm", "gflops"]["significant"]
+    (tmp_path / "a1.json").write_text(json.dumps(a[0]))
+    (tmp_path / "b1.json").write_text(json.dumps(b[0]))
+    from waggle import cpu
+    from waggle.session import session_from_dict
+
+    assert all(r["significant"] for r in cpu.cpu_diff(session_from_dict(a[0], "a"), session_from_dict(b[0], "b")))
+
+
+def test_a_figure_missing_from_a_run_is_shown_but_not_marked(diff, figures):
+    a, b = in_turn([{"ms": 200.0}, {"ms": 200.0, "gflop": None, "samples": 500}, {"ms": 200.0}], [{"ms": 100.0}] * 3)
+    row = figures(a, b)["gemm", "gflops"]
+    assert (row["a"], row["a_runs"], row["b_runs"], row["significant"]) == (5.0, 2, 3, False)
+    _, out, _ = diff(a, b, "--cpu")
+    # Only the time per call, which every run has, is counted among the comparisons.
+    assert "1 figure(s) of zones of at least 1 ms compared; chance alone would mark up to about 0.1 of them." in out
+    assert "gemm  (only in 2 of 3 runs of A)" in out
+
+
+def test_a_sampled_run_without_a_sample_in_a_zone_has_a_share_of_none(figures):
+    a, b = in_turn([{"samples": 0}, {"samples": 0}, {"samples": 4}], [{"samples": 90}, {"samples": 80}, {"samples": 85}], ms=100.0)
+    row = figures(a, b)["gemm", "samples_pct"]
+    assert (row["a"], row["a_max"], row["a_runs"], row["b"]) == (0.0, 0.4, 3, 8.5)
+    assert row["significant"] and row["change_pct"] is None
+
+
+def test_a_rate_counts_the_zones_children_so_its_whole_time_is_held_to_the_floor(figures):
+    # A driver that spends 0.2 ms of its own around 200 ms of work.
+    found = figures(*in_turn([{"ms": 200.0}] * 3, [{"ms": 100.0}] * 3, own_ms=0.2), "--min-ms", "1")
+    assert found["gemm", "gflops"]["significant"]
+    found = figures(*in_turn([{"own_ms": 0.2}] * 3, [{"own_ms": 0.4}] * 3, ms=200.0), "--min-ms", "1")
+    assert found["gemm", "time_ms"]["change_pct"] == pytest.approx(100.0) and not found["gemm", "time_ms"]["significant"]
+    found = figures(*in_turn([{"ms": 0.2}] * 3, [{"ms": 0.1}] * 3), "--min-ms", "1")
+    assert not any(r["significant"] for r in found.values())
+
+
+def test_the_text_adds_the_cpu_section_after_the_times(diff):
+    sets = in_turn([{"ms": 200.0}, {"ms": 250.0}, {"ms": 400.0}], [{"ms": 100.0}, {"ms": 125.0}, {"ms": 100.0}])
+    _, out, err = diff(*sets)
+    assert err == "" and out.index("A median ms") < out.index("CPU, zone by zone: 2 figure(s) of zones")
+    [line] = [text for text in out.splitlines() if "gflops" in text]
+    assert line.split() == ["+150.0%*", "4", "(2.5-5)", "10", "(8-10)", "gflops", "gemm"]
+    _, alone, _ = diff(*sets, "--cpu")
+    assert "A median ms" not in alone and "CPU, zone by zone" in alone and "a.json, 3 runs" in alone
+    # Without CPU data there is nothing to add, nor to say.
+    assert "CPU" not in diff(*interleaved([5.0, 5.1], [5.0, 5.1]))[1]
+
+
+def test_runs_without_cpu_data_are_named(diff):
+    a, b = in_turn([{"ms": 5.0}, {"ms": 5.0, "gflop": None}], [{"ms": 5.0}, {"ms": 5.0}])
+    code, out, _ = diff(a, b, "--strict")
+    assert code == 0 and "CPU data in every run: none in run 2 of A" in out and "CPU, zone by zone" not in out
+    with pytest.raises(SystemExit, match="none in run 2 of A"):
+        diff(a, b, "--cpu")
+
+
+def test_a_single_run_marks_no_cpu_figure(diff, figures):
+    sets = in_turn([{"ms": 200.0}], [{"ms": 100.0}] * 3)
+    assert not any(r["significant"] for r in figures(*sets).values())
+    assert "none is marked, as a single run has no measure of noise" in diff(*sets, "--cpu")[1]
+
+
+def test_cpu_csv_holds_only_the_table_and_checks_still_apply(diff):
+    sets = in_turn([{"ms": 100.0}] * 3, [{"ms": 200.0}] * 3)
+    code, out, err = diff(*sets, "--cpu", "--format", "csv", "--fail-above", "10")
+    assert {r["metric"] for r in csv.DictReader(io.StringIO(out))} == {"time_ms", "gflops"}
+    assert code == 1 and "chance alone" in err and "gemm (+100.0%)" in err
