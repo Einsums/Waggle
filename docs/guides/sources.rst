@@ -229,6 +229,7 @@ In JSON, ``outer_functions`` has the first grouping, with every inlined call, an
 An instruction the compiler gave no line of its own (line 0, such as a register copy) takes the line of the next instruction that has one, in the same function, and ``--lines`` says how many samples were moved so.
 It matters most for tight loops: a sample names the instruction about to run, which in a short loop is the loop's first nearly every time, and that is often such a copy; ``--asm`` shows the instruction as it is.
 Each file is checked to be the one that ran, by its build id (its UUID on macOS), or by its size and time when it was linked without one: a rebuilt file is reported, not read, as its lines would be wrong.
+Its functions keep their names all the same: the program saves the names of the functions it was sampled in with the session, so only their lines and machine code need the file that ran.
 Code with no file, the kernel's vDSO (``clock_gettime``), is named by its module alone.
 
 Time in code without line information, a BLAS library or the vDSO, says little by itself: "38% in ``mkl_blas_avx512_dgemm_kernel``".

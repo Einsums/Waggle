@@ -7,7 +7,8 @@ The collector saves raw addresses and a module map: each loaded file's path, loa
 ranges, and its GNU build id, or where it has none (conda-forge links none) its size and time.
 Here an address finds its module, the module's file is checked to be the one that ran, and its
 addresses go to a symbolizer in one batch per module. A rebuilt or missing file is reported, not
-read: its lines would be wrong.
+read: its lines would be wrong. Its functions still have names, those the program saved with the
+samples (``functions``), without files or lines.
 
 On Linux the symbolizer is ``llvm-symbolizer`` when it is on the path, else ``addr2line``.
 On macOS the build id is the image's Mach-O UUID, and the map also gives where each image's header
@@ -34,6 +35,7 @@ import platform
 import re
 import shutil
 import subprocess
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -221,7 +223,7 @@ def module_problem(module: dict[str, Any]) -> str:
     return ""
 
 
-def _module_of(modules: list[dict[str, Any]], address: int) -> dict[str, Any] | None:
+def module_of(modules: list[dict[str, Any]], address: int) -> dict[str, Any] | None:
     for module in modules:
         for start, end in module.get("ranges", []):
             if int(start, 16) <= address < int(end, 16):
@@ -357,13 +359,28 @@ def own_lines(module: dict[str, Any], offsets: list[int]) -> dict[int, int]:
     return {o: f[0].line if f else 0 for o, f in _resolve(tool, module, offsets).items()}
 
 
-def symbolize(modules: list[dict[str, Any]], addresses: list[int]) -> Result:
-    """Name each of @p addresses through @p modules, the ``cpu`` extension's module map."""
+class SavedNames:
+    """The functions a session names itself: its ``functions``, each a start, an end and a name."""
+
+    def __init__(self, functions: list[list[str]]) -> None:
+        self._functions = sorted((int(start, 16), int(end, 16), short_name(name)) for start, end, name in functions)
+        self._starts = [start for start, _, _ in self._functions]
+
+    def at(self, address: int) -> str:
+        """The function holding @p address; empty if the session names none."""
+        i = bisect_right(self._starts, address) - 1
+        return self._functions[i][2] if i >= 0 and address < self._functions[i][1] else ""
+
+
+def symbolize(modules: list[dict[str, Any]], addresses: list[int], functions: list[list[str]] | None = None) -> Result:
+    """Name each of @p addresses through @p modules, the ``cpu`` extension's module map, or where
+    that gives no name through @p functions, the names saved with the samples."""
     result = Result()
+    saved = SavedNames(functions or [])
     used: set[str] = set()
     by_module: dict[str, tuple[dict[str, Any], list[int]]] = {}
     for address in set(addresses):
-        module = _module_of(modules, address)
+        module = module_of(modules, address)
         if module is None:
             result.locations[address] = Location(address)
             continue
@@ -374,11 +391,14 @@ def symbolize(modules: list[dict[str, Any]], addresses: list[int]) -> Result:
         problem = module_problem(module) or ("" if tool else _no_tool(module))
         frames = {} if problem or tool is None else _with_lines(tool, module, [a - base for a in members])
         if problem:
-            result.problems[path] = problem
+            named = any(saved.at(a) for a in members)
+            result.problems[path] = problem + ("; its functions are named as the run saved them, without lines" if named else "")
         elif tool is not None:
             used.add(tool.name)
         for address in members:
             found, line_from = frames.get(address - base, ((), 0))
+            if not (found and found[-1].function) and (name := saved.at(address)):
+                found = (Frame(name, "", 0),)
             result.locations[address] = Location(address, path, address - base, found, line_from + base if line_from else 0)
     result.tool = ", ".join(sorted(used)) if used else (tool.name if (tool := _gnu_tool()) else "")
     return result

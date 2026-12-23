@@ -297,8 +297,10 @@ class WAGGLE_EXPORT Consumer {
 
     /// The session file's "cpu" extension: the machine, then what the sampling and numa sources
     /// found, each when it ran. Empty when neither ran, unless @p always (the roofline source
-    /// needs the machine). Caller must hold the shared lock.
-    [[nodiscard]] auto cpu_json(bool always = false) const -> std::string;
+    /// needs the machine). With @p names, the sampled code's functions by name too, so that the file
+    /// can be read once its program was rebuilt; they take tenths of a second in a large program.
+    /// Caller must hold the shared lock.
+    [[nodiscard]] auto cpu_json(bool always = false, bool names = false) const -> std::string;
 
     /// The numa source: where each large block's pages are, set against the nodes the program's
     /// threads run on, checked by @ref numa_pass at most every 500 ms while it is on. Blocks of

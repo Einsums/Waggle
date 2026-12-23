@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <cstdint>
 #include <sstream>
 #include <string>
 
@@ -63,6 +64,9 @@ namespace {
 [[gnu::noinline]] int waggle_symbol_probe(int x) {
     return x * 3 + 1;
 }
+[[gnu::noinline]] int other_symbol_probe(int x) {
+    return x * 5 + 1;
+}
 } // namespace
 
 // On Linux regions were named by bare addresses: dladdr knows only exported symbols, and a library
@@ -77,4 +81,24 @@ TEST_CASE("A code address is named after the function it is in, exported or not"
     CHECK(name == "(anonymous namespace)::waggle_symbol_probe");
 #endif
     CHECK(waggle_symbol_probe(1) == 4); // keeps it
+}
+
+TEST_CASE("The functions holding a set of addresses are each named once", "[sources]") {
+    auto const probe = reinterpret_cast<uint64_t>(&waggle_symbol_probe);
+    auto const other = reinterpret_cast<uint64_t>(&other_symbol_probe);
+    // Out of order, two in one function, and one in no code at all.
+    auto const found = waggle::functions_holding({other + 4, probe + 4, 16, probe});
+#ifdef _WIN32
+    CHECK(found.empty());
+#else
+    REQUIRE(found.size() == 2);
+    CHECK(found[0].start < found[1].start);
+    auto const &mine = found[probe < other ? 0 : 1];
+    CHECK(mine.name == "(anonymous namespace)::waggle_symbol_probe(int)");
+    CHECK(found[probe < other ? 1 : 0].name == "(anonymous namespace)::other_symbol_probe(int)");
+    CHECK(mine.start == probe);
+    CHECK(mine.end > probe + 4);
+    CHECK((other < mine.start || other >= mine.end));
+#endif
+    CHECK(waggle_symbol_probe(1) + other_symbol_probe(1) == 4 + 6); // keeps them
 }

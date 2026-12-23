@@ -18,7 +18,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
-from .analysis import MIN_CHANGE_PCT, RunSets, aggregate_flat, chance_of_separation, compare_runs, compare_snapshots, name_matches, walk
+from .analysis import MIN_CHANGE_PCT, RunSets, RunsRow, aggregate_flat, chance_of_separation, compare_runs, compare_snapshots, name_matches, walk
 from .conditions import Comparability, comparability, describe, order_of_runs
 from .session import Session, read_session_file, session_from_dict
 
@@ -72,6 +72,12 @@ def add_parsers(sub) -> None:
         help="only the CPU section: each zone's samples, FLOP rate, bandwidth and efficiencies before and after "
         "(text output adds it after the times whenever both sessions have CPU data)",
     )
+    diff.add_argument(
+        "--functions",
+        action="store_true",
+        help="only the functions: the CPU time of each before and after, from the samples of a WAGGLE_SOURCES=sampling run",
+    )
+    diff.add_argument("--zone", metavar="NAME", help="with --functions: only the samples in this zone, its children's left out")
     diff.set_defaults(action=diff_sessions)
 
     from . import calibrate, cpu
@@ -198,6 +204,10 @@ def _exit_code(args: argparse.Namespace, found: Comparability, grew: list[tuple[
 def diff_sessions(args: argparse.Namespace) -> int:
     if len(args.files) > 2:
         raise SystemExit("diff takes one or two files")
+    if args.functions and args.cpu:
+        raise SystemExit("--functions and --cpu are each a comparison of their own; give one")
+    if args.zone is not None and not args.functions:
+        raise SystemExit("--zone goes with --functions; --filter picks zones by name")
     if args.runs:
         return _diff_runs(args)
     if len(args.files) == 2:
@@ -211,7 +221,10 @@ def diff_sessions(args: argparse.Namespace) -> int:
         a, b = (_pick(sessions, w) for w in (args.sessions or ("0", "-1")))
     found = comparability([a], [b])
     _say(args, _heading(a, b), found)
-    _compare(args, a, b)
+    if args.functions:
+        _compare_functions(args, [a], [b])
+    else:
+        _compare(args, a, b)
     return _exit_code(args, found, _grew(args, a, b))
 
 
@@ -239,13 +252,13 @@ def _diff_runs(args: argparse.Namespace) -> int:
     if single and args.fail_above is not None:
         raise SystemExit(f"--fail-above with --runs needs at least two runs on each side; only one in {' and '.join(single)}")
 
-    from .cpu import cpu_diff_runs, has_cpu_data
+    from .cpu import has_cpu_data
 
     found = comparability(a, b)
     lacking = [f"run {i} of {name}" for name, side in (("A", a), ("B", b)) for i, s in enumerate(side, 1) if not has_cpu_data(s)]
     if lacking and args.cpu:
         raise SystemExit(f"--cpu needs CPU data in every run: record them with WAGGLE_SOURCES=sampling, roofline or numa (none in {', '.join(lacking)})")
-    if lacking and len(lacking) < len(a) + len(b) and args.format == "text":
+    if lacking and len(lacking) < len(a) + len(b) and args.format == "text" and not args.functions:
         found.notes.append(f"There is no CPU section, as it needs CPU data in every run: none in {', '.join(lacking)}.")
     first = order_of_runs(a, b)
     if first and not single:
@@ -259,17 +272,29 @@ def _diff_runs(args: argparse.Namespace) -> int:
     _say(args, [f"A: {args.files[0]}, {counts[0]}", f"B: {args.files[1]}, {counts[1]}{interleaved}"], found)
 
     rows = [r for r in compare_runs([s.snapshot for s in a], [s.snapshot for s in b]) if name_matches(r.name, args.filter)]
+    if args.functions:
+        _compare_functions(args, a, b)
+    else:
+        _compare_runs(args, a, b, rows)
+    grew = [(r.name, r.delta_pct) for r in rows if r.marked(args.min_ms) and r.delta_pct is not None]
+    return _exit_code(args, found, [g for g in grew if args.fail_above is not None and g[1] > args.fail_above])
+
+
+def _compare_runs(args: argparse.Namespace, a: list[Session], b: list[Session], rows: list[RunsRow]) -> None:
+    """Print the zones of two sets of runs, @p rows, and their CPU figures."""
+    from .cpu import cpu_diff_runs, has_cpu_data
 
     def by_chance(compared: int, what: str) -> str:
         line = f"{compared} {what} of at least {args.min_ms:g} ms compared; "
-        if single:
+        if min(len(a), len(b)) < 2:
             return line + "none is marked, as a single run has no measure of noise."
         return line + f"chance alone would mark up to about {_count(compared * chance_of_separation(len(a), len(b)))} of them."
 
     summary = by_chance(sum(r.large_enough(args.min_ms) for r in rows), "zone(s)")
     shown = rows[: args.top] if args.top else rows
     cpu = []
-    if not lacking and (args.cpu or args.format == "text"):
+    cpu_data = all(has_cpu_data(s) for s in (*a, *b))
+    if cpu_data and (args.cpu or args.format == "text"):
         cpu = [r for r in cpu_diff_runs(a, b) if name_matches(r.name, args.filter)]
     cpu_summary = by_chance(sum(r.complete and r.large_enough(args.min_ms) for r in cpu), "figure(s) of zones")
     if args.format == "text":
@@ -304,8 +329,59 @@ def _diff_runs(args: argparse.Namespace) -> int:
             ["delta_ms", "delta_pct", "significant", "a_ms", "a_min_ms", "a_max_ms", "b_ms", "b_min_ms", "b_max_ms", "name"],
             args.format,
         )  # fmt: skip
-    grew = [(r.name, r.delta_pct) for r in rows if r.marked(args.min_ms) and r.delta_pct is not None]
-    return _exit_code(args, found, [g for g in grew if args.fail_above is not None and g[1] > args.fail_above])
+
+
+def _compare_functions(args: argparse.Namespace, a: list[Session], b: list[Session]) -> None:
+    """Print each function's CPU time in the runs of @p a and of @p b, one or more a side."""
+    from .cpu import functions_diff
+
+    lacking = [
+        f"run {i} of {name}" if len(side) > 1 else name
+        for name, side in (("A", a), ("B", b))
+        for i, s in enumerate(side, 1)
+        if "sampling" not in (s.extensions.get("cpu") or {})
+    ]
+    if lacking:
+        raise SystemExit(f"--functions needs samples in every run: record them with WAGGLE_SOURCES=sampling (none in {', '.join(lacking)})")
+    rows, problems = functions_diff(a, b, args.zone)
+    if args.zone is not None and not rows:
+        raise SystemExit(f"no samples in zone {args.zone!r} on either side")
+    rows = [r for r in rows if name_matches(r.name, args.filter)]
+    compared = sum(r.large_enough(args.min_ms) for r in rows)
+    where = f" in {args.zone}" if args.zone is not None else ""
+    summary = f"CPU time by function{where}: {compared} function(s) of at least {args.min_ms:g} ms compared"
+    pair = len(a) == len(b) == 1
+    if pair:
+        summary += "."
+    elif min(len(a), len(b)) < 2:
+        summary += "; none is marked, as a single run has no measure of noise."
+    else:
+        summary += f"; chance alone would mark up to about {_count(compared * chance_of_separation(len(a), len(b)))} of them."
+    unnamed = [f"{path}: {why}" for path, why in sorted(problems.items())]
+    if args.format == "text":
+        # A function of a sample or two is no news unless asked for.
+        shown = rows if args.top else [r for r in rows if r.large_enough(args.min_ms)]
+        print(f"{summary}\n")
+        if pair:
+            print(_text_runs(shown[: args.top or None], args.min_ms, "ms", _ms, heading="function",
+                             mark="* a change larger than three times the uncertainty of the sample counts"))  # fmt: skip
+        else:
+            print(_text_runs(shown[: args.top or None], args.min_ms, "median ms", _ms, heading="function"))
+        if unnamed:
+            print("\nFunctions without names, counted by file:\n" + "\n".join(f"  {line}" for line in unnamed))
+        return
+    for line in (summary, *unnamed):
+        print(line, file=sys.stderr)
+    _emit(
+        [
+            {"delta_ms": r.delta, "delta_pct": r.delta_pct, "significant": r.marked(args.min_ms),
+             "a_ms": r.median_a, "a_min_ms": min(r.a), "a_max_ms": max(r.a),
+             "b_ms": r.median_b, "b_min_ms": min(r.b), "b_max_ms": max(r.b), "function": r.name}
+            for r in rows[: args.top or None]
+        ],
+        ["delta_ms", "delta_pct", "significant", "a_ms", "a_min_ms", "a_max_ms", "b_ms", "b_min_ms", "b_max_ms", "function"],
+        args.format,
+    )  # fmt: skip
 
 
 def _metric_and_zone(row: CpuRunsRow) -> str:
@@ -319,21 +395,27 @@ def _text_runs(
     middle: str,
     number: Callable[[float], str],
     label: Callable[..., str] = lambda row: row.name,
-    label_heading: str = "zone",
+    heading: str = "zone",
+    mark: str = f"* every run of one side beats every run of the other, and the medians differ by {MIN_CHANGE_PCT:g}% or more",
 ) -> str:
-    """A table of medians and ranges; @p middle names the median, @p number formats a value and
-    @p label says what a row is about."""
+    """A table of medians and ranges, or of values for one run a side; @p middle names the value,
+    @p number formats one, @p label says what a row is about under @p heading, and @p mark what
+    the asterisk means."""
     if not rows:
-        return "(no zones)"
-    cells = [("change ", f"A {middle} (min-max)", f"B {middle} (min-max)", label_heading)]
+        return f"(no {heading.split()[-1]}s)"
+    pair = len(rows[0].a) == len(rows[0].b) == 1
+    spread = "" if pair else " (min-max)"
+    cells = [("change ", f"A {middle}{spread}", f"B {middle}{spread}", heading)]
     for r in rows:
         change = "" if r.delta_pct is None else f"{r.delta_pct:+.1f}%"
-        sides = (f"{number(m)} ({number(min(v))}-{number(max(v))})" for m, v in ((r.median_a, r.a), (r.median_b, r.b)))
+        sides = (
+            number(m) if pair else f"{number(m)} ({number(min(v))}-{number(max(v))})" for m, v in ((r.median_a, r.a), (r.median_b, r.b))
+        )
         cells.append((change + ("*" if r.marked(min_ms) else " "), *sides, label(r)))
     widths = [max(len(row[i]) for row in cells) for i in range(3)]
     lines = ["  ".join([*(c.rjust(w) for c, w in zip(row, widths)), row[3]]) for row in cells]
     if any(r.marked(min_ms) for r in rows):
-        lines += ["", f"* every run of one side beats every run of the other, and the medians differ by {MIN_CHANGE_PCT:g}% or more"]
+        lines += ["", mark]
     return "\n".join(lines)
 
 

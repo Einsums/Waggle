@@ -23,6 +23,7 @@
 #include "Numa.hpp"
 #include "Process.hpp"
 #include "Sources.hpp"
+#include "Symbols.hpp"
 
 WAGGLE_NAMESPACE_BEGIN
 
@@ -388,7 +389,7 @@ void write_samples_json(std::string &out, SampleCounts const &samples) {
 
 } // namespace
 
-auto Consumer::cpu_json(bool always) const -> std::string {
+auto Consumer::cpu_json(bool always, bool names) const -> std::string {
     bool const numa = _numa_passes.load(std::memory_order_relaxed) > 0;
     if (!_sampling_ever && !numa && !always) {
         return {};
@@ -404,6 +405,15 @@ auto Consumer::cpu_json(bool always) const -> std::string {
     out += fmt::format(R"(, "sampling": {{"event": "{}", "rate_hz": {}, "callchain": {}, "threads": {}, "samples": {}, "lost": {}}}, )"
                        R"("modules": {}, "zones": [)",
                        state.event, state.rate_hz, state.callchain, state.threads, state.samples, state.lost, sampling::module_map_json());
+    std::unordered_set<uint64_t> sampled;
+    auto const                   collect = [&](SampleCounts const &samples) {
+        for (auto const &[address, count] : samples.by_address) {
+            sampled.insert(address);
+        }
+        for (auto const &[pair, count] : samples.by_caller) {
+            sampled.insert({pair.first, pair.second});
+        }
+    };
     bool first = true;
     for (auto const &[thread_id, ts] : _threads) {
         // Each zone with samples, named by its path from the thread's root; an explicit stack, as
@@ -418,6 +428,8 @@ auto Consumer::cpu_json(bool always) const -> std::string {
             if (node->samples.total > 0 || node->worker_samples.total > 0) {
                 out += fmt::format(R"({}{{"thread": {}, "path": [{}], )", first ? "" : ", ", thread_id, path);
                 write_samples_json(out, node->samples);
+                collect(node->samples);
+                collect(node->worker_samples);
                 if (node->worker_samples.total > 0) {
                     out += R"(, "workers": {)";
                     write_samples_json(out, node->worker_samples);
@@ -433,8 +445,19 @@ auto Consumer::cpu_json(bool always) const -> std::string {
     }
     out += R"(], "no_zone": {)";
     write_samples_json(out, _unzoned);
-    out += "}}";
-    return out;
+    out += "}";
+    if (names) {
+        collect(_unzoned);
+        out += R"(, "functions": [)";
+        first = true;
+        for (auto const &function : functions_holding({sampled.begin(), sampled.end()})) {
+            out += fmt::format(R"({}["0x{:x}", "0x{:x}", "{}"])", first ? "" : ", ", function.start, function.end,
+                               detail::json_escape(function.name));
+            first = false;
+        }
+        out += "]";
+    }
+    return out + "}";
 }
 
 void Consumer::set_numa(bool on, int64_t min_bytes) {

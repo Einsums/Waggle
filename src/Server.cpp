@@ -1026,7 +1026,7 @@ void Server::write_session(Consumer &consumer, RequestHandlers const &handlers, 
     }
     // The collector's own: the sampling source's samples, by zone and address, and the machine the
     // roofline source's counts are measured against.
-    std::string const cpu = consumer.cpu_json(roofline::status().state == "active");
+    std::string const cpu = consumer.cpu_json(roofline::status().state == "active", true);
     if (!cpu.empty()) {
         json += std::string(first_section ? "" : ",") + "\n    \"cpu\": " + cpu;
         first_section = false;

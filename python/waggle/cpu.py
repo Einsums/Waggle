@@ -27,9 +27,9 @@ from typing import Any
 
 from . import elf, machine, macho
 from .findings import zone_findings
-from .analysis import RunSets, aggregate_flat, numeric_annotation
+from .analysis import RunSets, RunsRow, aggregate_flat, numeric_annotation
 from .session import Session
-from .symbolize import Location, Result, own_lines, symbolize
+from .symbolize import KERNEL_START, Location, Result, SavedNames, module_of, own_lines, symbolize
 
 SCHEMA = "waggle.cpu.summary/1"
 
@@ -124,7 +124,7 @@ def _caller_addresses(callers: Counter[tuple[int, int]]) -> set[int]:
 def _symbols(ext: dict[str, Any], addresses: set[int], wanted: bool) -> Result:
     if not wanted:
         return Result(locations={a: Location(a) for a in addresses})
-    return symbolize(ext.get("modules", []), sorted(addresses))
+    return symbolize(ext.get("modules", []), sorted(addresses), ext.get("functions"))
 
 
 def _symbols_note(result: Result) -> dict[str, Any]:
@@ -577,6 +577,77 @@ def cpu_diff_runs(a: Sequence[Session], b: Sequence[Session], machine_file: str 
                 zone_ms = own_ms if metric in ("time_ms", "samples_pct") else whole_ms
                 rows.append(CpuRunsRow(name, va, vb, metric, zone_ms, len(a), len(b)))
     return rows
+
+
+# ---- Functions before and after ------------------------------------------------------------------
+
+
+def function_times(session: Session, zone: str | None = None, *, saved: bool = True) -> tuple[Counter[str], dict[str, str]]:
+    """The samples of each function in @p session, or in its zone @p zone, by the function that holds
+    the code once inlining is undone; and why any module's functions have no names. Code without a
+    name is counted by its module, as its addresses mean nothing in another build. The names are
+    those the program saved, which no rebuild can lose, unless @p saved is False or it saved none."""
+    ext = _extension(session)
+    zones, why = _by_zone(ext), {}
+    counts = zones.get(zone, Counter()) if zone is not None else sum(zones.values(), Counter())
+    modules, problems = ext.get("modules", []), {}
+    if saved and "functions" in ext:
+        names = SavedNames(ext["functions"])
+        name_of = {a: names.at(a) for a in counts}
+    else:
+        result = _symbols(ext, set(counts), True)
+        why = result.problems
+        name_of = {a: outer.function if (outer := location.outer) is not None else "" for a, location in result.locations.items()}
+    functions: Counter[str] = Counter()
+    for address, n in counts.items():
+        name = name_of.get(address, "")
+        if not name:
+            module = module_of(modules, address)
+            path = module["path"] if module else ""
+            if path in why:
+                problems[path] = why[path]
+            name = f"[{os.path.basename(path)}]" if path else "[kernel]" if address >= KERNEL_START else "[unknown]"
+        functions[name] += n
+    return functions, problems
+
+
+def functions_diff(a: Sequence[Session], b: Sequence[Session], zone: str | None = None) -> tuple[list[FunctionRow], dict[str, str]]:
+    """Each function's CPU time in every run of two sets, largest change between medians first, and
+    why any module's functions have no names. The names all come from the same place, as a debugger
+    and a symbol table can disagree about one: the programs, when every run saved them."""
+    saved = all("functions" in _extension(s) for s in (*a, *b))
+    problems: dict[str, str] = {}
+    sides = []
+    for side in (a, b):
+        runs = []
+        for session in side:
+            counts, why = function_times(session, zone, saved=saved)
+            problems |= why
+            runs.append((counts, 1000.0 / session.extensions["cpu"]["sampling"]["rate_hz"]))
+        sides.append(runs)
+    names = {name for runs in sides for counts, _ in runs for name in counts}
+    rows = [FunctionRow(name, *([counts[name] * ms for counts, ms in runs] for runs in sides), ms_a=sides[0][0][1], ms_b=sides[1][0][1]) for name in names]
+    rows.sort(key=lambda r: (-abs(r.delta), r.name))
+    return rows, problems
+
+
+@dataclass
+class FunctionRow(RunsRow):
+    """A function's CPU time in each run: its samples, each worth the time between two."""
+
+    ms_a: float  # the time a sample stands for
+    ms_b: float
+
+    @property
+    def noise_ms(self) -> float:
+        """For one run a side: three times what the sample counts themselves are uncertain by. A
+        count of n varies by about its square root."""
+        return 3.0 * (self.a[0] * self.ms_a + self.b[0] * self.ms_b) ** 0.5
+
+    def marked(self, min_ms: float) -> bool:
+        if len(self.a) == len(self.b) == 1:
+            return self.large_enough(min_ms) and abs(self.delta) > self.noise_ms
+        return super().marked(min_ms)
 
 
 def _text_diff(rows: list[dict[str, Any]]) -> str:

@@ -142,6 +142,32 @@ A share of samples is set against the uncertainty of the sample counts instead, 
 The spread is what varied inside each run, not from one run to the next: a run slowed as a whole, by heat or by another program, can still be marked, so compare several runs with ``--runs`` before relying on a small change.
 ``--cpu`` gives the CPU section alone, in any ``--format``, with ``--runs`` or without.
 
+Functions
+~~~~~~~~~
+
+``--functions`` compares the CPU time of each function in two sessions recorded with the ``sampling`` source, over the whole program or, with ``--zone NAME``, in one zone without its children:
+
+.. code-block:: text
+
+    $ waggle diff old.json new.json --functions --zone gemm
+
+    CPU time by function in gemm: 2 function(s) of at least 1 ms compared.
+
+     change    A ms   B ms  function
+    -75.0%*   400.0  100.0  ns::pack<double>
+     +0.2%     4000   4010  ns::kernel
+
+    * a change larger than three times the uncertainty of the sample counts
+
+A function's time is its samples, each worth the time between two; code inlined into a function is counted as that function's.
+Times are compared rather than shares, as one function's share changes whenever another's time does.
+Code without a name, such as most of a vendor's BLAS, is counted by its file, in brackets.
+The names are the ones each program saved with its samples, so the comparison works after a rebuild in the same place; a session from an older Waggle has none, and needs the files that ran.
+
+For two sessions a change is marked when it is more than chance would move the sample counts, which says nothing of how much the program varies from run to run.
+With ``--runs`` a function follows the rule for zones instead: every run of one side beats every run of the other.
+``--fail-above`` checks the zones' times, here as elsewhere.
+
 Recording a live stream
 =======================
 

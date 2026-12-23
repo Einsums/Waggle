@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -70,6 +71,25 @@ def check_hot_line(program: str, tmp: Path) -> None:
     check(asm["function"].endswith("hot_loop"), f"--asm disassembled {asm['function']}, not hot_loop")
     check(asm["samples_pct"] >= 85.0 and any(i["samples"] for i in asm["instructions"]), "--asm put no samples on hot_loop")
     print(f"sampling: line {hot} has {top['samples_pct']}% of hot_line's samples")
+
+
+def check_names_without_the_program(program: str, tmp: Path) -> None:
+    """A run's functions keep their names once the program that ran is gone, as after a rebuild."""
+    ran = tmp / "ran"
+    shutil.copy2(program, ran)
+    saved = tmp / "gone.json"
+    check(record(str(ran), "[.hot_line]", saved) is not None, "the copied program saved no samples")
+    ran.unlink()
+    lines = waggle_cpu(str(saved), "--zone", "hot_line", "--lines")
+    top = lines["outer_functions"][0]
+    check(top["function"].endswith("hot_loop") and top["samples_pct"] >= 85.0, f"without the program, the top function is {top}")
+    why = [text for path, text in lines["symbols"]["problems"].items() if Path(path).name == "ran"]
+    check(bool(why) and "gone" in why[0] and "as the run saved them" in why[0], f"the missing program is reported as {why}")
+    command = [sys.executable, "-m", "waggle", "diff", str(tmp / "hot.json"), str(saved), "--functions", "--zone", "hot_line", "--format", "json"]
+    out = subprocess.run(command, check=True, capture_output=True, text=True)
+    row = next(r for r in json.loads(out.stdout) if r["function"].endswith("hot_loop"))
+    check(row["a_ms"] > 500 and row["b_ms"] > 500, f"the program and its copy compare as {row}")
+    print(f"sampling: hot_loop took {row['a_ms']:.0f} ms and, in a program since removed, {row['b_ms']:.0f} ms")
 
 
 def check_caller_lines(program: str, tmp: Path) -> None:
@@ -146,6 +166,7 @@ def main() -> None:
             unknown = [m["path"] for m in modules if not m.get("arch")]
             check(bool(modules) and not unknown, f"no architecture for {unknown[:3]}")
         check_hot_line(program, Path(tmp))
+        check_names_without_the_program(program, Path(tmp))
         check_caller_lines(program, Path(tmp))
         check_live(program)
     print(f"sampling: {summary['sampling']['samples']} samples as expected")

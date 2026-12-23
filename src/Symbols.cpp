@@ -7,8 +7,12 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "Sources.hpp"
 
@@ -23,19 +27,26 @@
 #    include <dlfcn.h>
 #endif
 
+#ifdef __APPLE__
+#    include <iterator>
+#    include <mach-o/dyld.h>
+#    include <mach-o/loader.h>
+#    include <optional>
+#endif
+
 #ifdef __linux__
-#    include <algorithm>
 #    include <cstring>
 #    include <elf.h>
 #    include <fcntl.h>
+#    include <fstream>
 #    include <link.h>
 #    include <map>
 #    include <memory>
 #    include <mutex>
+#    include <sys/auxv.h>
 #    include <sys/mman.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
-#    include <vector>
 #endif
 
 WAGGLE_NAMESPACE_BEGIN
@@ -48,12 +59,16 @@ auto module_and_offset(std::string_view module, void const *address, void const 
 }
 
 #ifndef _WIN32
-auto readable(char const *mangled) -> std::string {
-    int               status    = 0;
-    char             *demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
-    std::string const name      = status == 0 && demangled != nullptr ? demangled : mangled;
+auto demangle(char const *mangled) -> std::string {
+    int         status    = 0;
+    char       *demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
+    std::string name      = status == 0 && demangled != nullptr ? demangled : mangled;
     std::free(demangled); // NOLINT(cppcoreguidelines-no-malloc)
-    return short_function_name(name);
+    return name;
+}
+
+auto readable(char const *mangled) -> std::string {
+    return short_function_name(demangle(mangled));
 }
 #endif
 
@@ -79,26 +94,27 @@ class ElfFunctions {
         munmap(map, static_cast<size_t>(st.st_size));
     }
 
-    /// The function at @p offset, mangled; empty if none covers it.
-    [[nodiscard]] auto at(uintptr_t offset) const -> std::string const * {
+    struct Function {
+        uintptr_t   start;
+        uintptr_t   size;
+        std::string name; ///< mangled
+    };
+
+    /// The function at @p offset; null if none covers it.
+    [[nodiscard]] auto at(uintptr_t offset) const -> Function const * {
         auto it =
             std::upper_bound(_functions.begin(), _functions.end(), offset, [](uintptr_t o, Function const &f) { return o < f.start; });
         if (it == _functions.begin()) {
             return nullptr;
         }
         --it;
-        return offset < it->start + it->size ? &it->name : nullptr;
+        return offset < it->start + it->size ? &*it : nullptr;
     }
 
     /// Whether symbol values are addresses (a fixed-position executable) rather than offsets.
     [[nodiscard]] auto absolute() const -> bool { return _absolute; }
 
   private:
-    struct Function {
-        uintptr_t   start;
-        uintptr_t   size;
-        std::string name;
-    };
     std::vector<Function> _functions;
     bool                  _absolute{false};
 
@@ -152,6 +168,112 @@ auto elf_functions(char const *path) -> ElfFunctions const & {
     }
     return *entry;
 }
+
+/// Where files are mapped whose path no longer leads to them, as after a rebuild while the program
+/// ran: what is there now would name other functions.
+auto replaced_code() -> std::vector<std::pair<uint64_t, uint64_t>> {
+    std::vector<std::pair<uint64_t, uint64_t>> replaced;
+    std::ifstream                              maps("/proc/self/maps");
+    for (std::string line; std::getline(maps, line);) {
+        if (line.ends_with(" (deleted)")) {
+            // "start-end permissions offset device inode path"
+            char          *end   = nullptr;
+            uint64_t const start = std::strtoull(line.c_str(), &end, 16);
+            if (*end == '-') {
+                replaced.emplace_back(start, std::strtoull(end + 1, nullptr, 16));
+            }
+        }
+    }
+    return replaced;
+}
+#endif
+
+#ifdef __APPLE__
+/// One loaded image's code: the sections that hold its functions, and where each function starts,
+/// which the linker lists for every image, those of the shared cache included.
+class ImageFunctions {
+  public:
+    ImageFunctions(mach_header_64 const *header, uintptr_t slide) {
+        segment_command_64 const    *linkedit = nullptr;
+        linkedit_data_command const *starts   = nullptr;
+        auto const                  *command  = reinterpret_cast<load_command const *>(header + 1);
+        for (uint32_t c = 0; c < header->ncmds; ++c) {
+            if (command->cmd == LC_SEGMENT_64) {
+                auto const *segment = reinterpret_cast<segment_command_64 const *>(command);
+                if (std::string_view(segment->segname) == SEG_LINKEDIT) {
+                    linkedit = segment;
+                }
+                auto const *sections = reinterpret_cast<section_64 const *>(segment + 1);
+                for (uint32_t i = 0; i < segment->nsects; ++i) {
+                    auto const &section = sections[i];
+                    // Stubs are code too, but jumps to other images' functions and none of their own.
+                    if ((section.flags & S_ATTR_PURE_INSTRUCTIONS) != 0 && (section.flags & SECTION_TYPE) != S_SYMBOL_STUBS) {
+                        _code.push_back({.start = section.addr + slide, .end = section.addr + slide + section.size});
+                    }
+                }
+            } else if (command->cmd == LC_FUNCTION_STARTS) {
+                starts = reinterpret_cast<linkedit_data_command const *>(command);
+            }
+            command = reinterpret_cast<load_command const *>(reinterpret_cast<char const *>(command) + command->cmdsize);
+        }
+        if (linkedit != nullptr && starts != nullptr) {
+            _list = reinterpret_cast<uint8_t const *>(linkedit->vmaddr + slide - linkedit->fileoff + starts->dataoff);
+            _size = starts->datasize;
+        }
+        _header = reinterpret_cast<uintptr_t>(header);
+    }
+
+    [[nodiscard]] auto holds(uintptr_t address) const -> bool { return section_of(address) != nullptr; }
+
+    /// Where the function holding @p address starts and ends.
+    [[nodiscard]] auto around(uintptr_t address) -> std::optional<std::pair<uintptr_t, uintptr_t>> {
+        read();
+        auto const *section = section_of(address);
+        auto const  next    = std::ranges::upper_bound(_starts, address);
+        if (section == nullptr || next == _starts.begin() || *std::prev(next) < section->start) {
+            return std::nullopt;
+        }
+        return std::pair{*std::prev(next), next == _starts.end() ? section->end : std::min(*next, section->end)};
+    }
+
+  private:
+    struct Range {
+        uintptr_t start;
+        uintptr_t end;
+    };
+    std::vector<Range>     _code;
+    std::vector<uintptr_t> _starts;
+    uint8_t const         *_list{nullptr};
+    std::size_t            _size{0};
+    uintptr_t              _header{0};
+
+    [[nodiscard]] auto section_of(uintptr_t address) const -> Range const * {
+        auto const it = std::ranges::find_if(_code, [&](Range const &r) { return address >= r.start && address < r.end; });
+        return it == _code.end() ? nullptr : &*it;
+    }
+
+    /// The list is of distances, each from the function before and the first from the header, seven
+    /// bits a byte with the lowest first, and ends at a zero. Read when first asked for.
+    void read() {
+        uintptr_t at       = _header;
+        uintptr_t distance = 0;
+        unsigned  shift    = 0;
+        for (std::size_t i = 0; i < _size; ++i) {
+            distance |= static_cast<uintptr_t>(_list[i] & 0x7F) << shift;
+            shift += 7;
+            if ((_list[i] & 0x80) == 0) {
+                if (distance == 0) {
+                    break;
+                }
+                at += distance;
+                _starts.push_back(at);
+                distance = 0;
+                shift    = 0;
+            }
+        }
+        _size = 0;
+    }
+};
 #endif
 
 } // namespace
@@ -177,8 +299,8 @@ auto function_at(void const *address) -> std::string {
         ElfFunctions const &functions = elf_functions(info.dli_fname);
         auto const          where     = reinterpret_cast<uintptr_t>(address);
         auto const          offset    = functions.absolute() ? where : where - reinterpret_cast<uintptr_t>(info.dli_fbase);
-        if (std::string const *name = functions.at(offset)) {
-            return readable(name->c_str());
+        if (auto const *function = functions.at(offset)) {
+            return readable(function->name.c_str());
         }
     }
 #    endif
@@ -187,6 +309,70 @@ auto function_at(void const *address) -> std::string {
     }
     return info.dli_fname != nullptr ? module_and_offset(info.dli_fname, address, info.dli_fbase) : fmt::format("{}", address);
 #endif
+}
+
+auto functions_holding(std::vector<uint64_t> addresses) -> std::vector<FunctionExtent> {
+    std::vector<FunctionExtent> found;
+#ifndef _WIN32
+    std::ranges::sort(addresses);
+    uint64_t looked_to = 0; // the end of the last function looked at, named or not
+#    ifdef __APPLE__
+    std::vector<ImageFunctions> images;
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        auto const *header = reinterpret_cast<mach_header_64 const *>(_dyld_get_image_header(i));
+        if (header != nullptr && header->magic == MH_MAGIC_64) {
+            images.emplace_back(header, static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(i)));
+        }
+    }
+    ImageFunctions *image = nullptr;
+    for (uint64_t const address : addresses) {
+        if (address < looked_to) {
+            continue;
+        }
+        if (image == nullptr || !image->holds(address)) {
+            auto const it = std::ranges::find_if(images, [&](ImageFunctions const &candidate) { return candidate.holds(address); });
+            image         = it == images.end() ? nullptr : &*it;
+        }
+        auto const extent = image == nullptr ? std::nullopt : image->around(address);
+        if (!extent) {
+            continue;
+        }
+        looked_to = extent->second;
+        Dl_info info{};
+        // dladdr gives the nearest symbol at or before the address: this function's, or no answer.
+        if (dladdr(reinterpret_cast<void const *>(extent->first), &info) != 0 && info.dli_sname != nullptr &&
+            reinterpret_cast<uintptr_t>(info.dli_saddr) == extent->first) {
+            if (std::string name = demangle(info.dli_sname); name != "<redacted>") {
+                found.push_back({.start = extent->first, .end = extent->second, .name = std::move(name)});
+            }
+        }
+    }
+#    else
+    auto const replaced = replaced_code();
+    // The program's own name can be relative, or one the shell found on its path; this link leads to
+    // the file that is running even when another has taken its place.
+    Dl_info program{};
+    dladdr(reinterpret_cast<void const *>(getauxval(AT_ENTRY)), &program);
+    for (uint64_t const address : addresses) {
+        Dl_info info{};
+        if (address < looked_to || dladdr(reinterpret_cast<void const *>(address), &info) == 0 || info.dli_fname == nullptr ||
+            info.dli_fbase == nullptr) {
+            continue;
+        }
+        bool const is_program = info.dli_fbase == program.dli_fbase;
+        if (!is_program && std::ranges::any_of(replaced, [&](auto const &r) { return address >= r.first && address < r.second; })) {
+            continue;
+        }
+        ElfFunctions const &functions = elf_functions(is_program ? "/proc/self/exe" : info.dli_fname);
+        uint64_t const      base      = functions.absolute() ? 0 : reinterpret_cast<uintptr_t>(info.dli_fbase);
+        if (auto const *function = functions.at(address - base)) {
+            looked_to = base + function->start + function->size;
+            found.push_back({.start = base + function->start, .end = looked_to, .name = demangle(function->name.c_str())});
+        }
+    }
+#    endif
+#endif
+    return found;
 }
 
 WAGGLE_NAMESPACE_END
