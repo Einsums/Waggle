@@ -1,7 +1,7 @@
 # Copyright (c) The Einsums Developers. All rights reserved.
 # Licensed under the MIT License. See LICENSE.txt in the project root for license information.
 
-"""The ``waggle`` command: the terminal viewer, and ``report``, ``diff`` and ``cpu`` for saved sessions.
+"""The ``waggle`` command: the terminal viewer, and ``report``, ``diff`` and ``cpu`` for saved sessions, ``bench`` to compare two programs.
 
 A library that ships its own command (``einsums profiler``) calls :func:`main` with its program
 name, its plugins, a window title and how its programs start a server.
@@ -15,8 +15,8 @@ from collections.abc import Sequence
 
 from .client import DEFAULT_HOST, DEFAULT_PORT, parse_endpoint
 
-#: Subcommands that work on saved sessions without the viewer.
-ACTIONS = ("report", "diff", "cpu", "calibrate")
+#: Subcommands that need no viewer.
+ACTIONS = ("report", "diff", "bench", "cpu", "calibrate")
 
 
 def viewer_parser(prog: str, server_hint: str = "WAGGLE_SERVER=1") -> argparse.ArgumentParser:

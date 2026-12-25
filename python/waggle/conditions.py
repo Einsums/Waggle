@@ -60,6 +60,11 @@ def _power_changes(conditions: dict[str, Any]) -> list[tuple[float, str]]:
     return [(at, source) for at, source in _object(conditions, "power").get("changes") or []]
 
 
+def ran_on_battery(session: Session) -> bool:
+    """Whether @p session's program is known to have run on battery power at any time."""
+    return _power_problem(_conditions(session)) is not None
+
+
 def _raised_heat(conditions: dict[str, Any]) -> str | None:
     """The worst thermal level when above nominal, empty when nominal, None when unknown."""
     worst = _object(conditions, "thermal").get("worst", "unknown")

@@ -51,39 +51,45 @@ def add_parsers(sub) -> None:
         help="compare all the runs in each file: medians, marking (*) a change only when every run of one side beats every run of the other",
     )
     diff.add_argument("--sessions", nargs=2, metavar=("A", "B"), help="index or label of each session to compare")
-    diff.add_argument("--filter", default="", help="only zones whose name matches this regex")
-    diff.add_argument("--top", type=int, default=0, help="only the N largest changes (default: all)")
-    diff.add_argument("--format", choices=("text", "csv", "json"), default="text")
-    diff.add_argument(
+    add_comparison_arguments(diff)
+    diff.set_defaults(action=diff_sessions)
+
+    from . import bench, calibrate, cpu
+
+    bench.add_parser(sub)
+    cpu.add_parser(sub)
+    calibrate.add_parser(sub)
+
+
+def add_comparison_arguments(parser: argparse.ArgumentParser) -> None:
+    """What ``diff`` and ``bench`` both take: which part of a comparison to print, how, and what to check."""
+    parser.add_argument("--filter", default="", help="only zones whose name matches this regex")
+    parser.add_argument("--top", type=int, default=0, help="only the N largest changes (default: all)")
+    parser.add_argument("--format", choices=("text", "csv", "json"), default="text")
+    parser.add_argument(
         "--fail-above",
         type=float,
         metavar="PCT",
         help="exit 1 if any zone's exclusive time grew by more than PCT percent (zones under --min-ms ignored)",
     )
-    diff.add_argument("--min-ms", type=float, default=1.0, help="ignore zones below this in A for --fail-above; with --runs, mark none below it on both sides (default: 1)")
-    diff.add_argument(
+    parser.add_argument("--min-ms", type=float, default=1.0, help="ignore zones below this in A for --fail-above; with several runs of each, mark none below it on both sides (default: 1)")
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="exit 1 if the runs may not be comparable: on battery, on a busy machine, with other settings, ...",
     )
-    diff.add_argument(
+    parser.add_argument(
         "--cpu",
         action="store_true",
         help="only the CPU section: each zone's samples, FLOP rate, bandwidth and efficiencies before and after "
         "(text output adds it after the times whenever both sessions have CPU data)",
     )
-    diff.add_argument(
+    parser.add_argument(
         "--functions",
         action="store_true",
         help="only the functions: the CPU time of each before and after, from the samples of a WAGGLE_SOURCES=sampling run",
     )
-    diff.add_argument("--zone", metavar="NAME", help="with --functions: only the samples in this zone, its children's left out")
-    diff.set_defaults(action=diff_sessions)
-
-    from . import calibrate, cpu
-
-    cpu.add_parser(sub)
-    calibrate.add_parser(sub)
+    parser.add_argument("--zone", metavar="NAME", help="with --functions: only the samples in this zone, its children's left out")
 
 
 def _load(path: str) -> list[Session]:
@@ -201,13 +207,17 @@ def _exit_code(args: argparse.Namespace, found: Comparability, grew: list[tuple[
     return 1 if grew or unfair else 0
 
 
-def diff_sessions(args: argparse.Namespace) -> int:
-    if len(args.files) > 2:
-        raise SystemExit("diff takes one or two files")
+def check_comparison_arguments(args: argparse.Namespace) -> None:
     if args.functions and args.cpu:
         raise SystemExit("--functions and --cpu are each a comparison of their own; give one")
     if args.zone is not None and not args.functions:
         raise SystemExit("--zone goes with --functions; --filter picks zones by name")
+
+
+def diff_sessions(args: argparse.Namespace) -> int:
+    if len(args.files) > 2:
+        raise SystemExit("diff takes one or two files")
+    check_comparison_arguments(args)
     if args.runs:
         return _diff_runs(args)
     if len(args.files) == 2:
@@ -248,6 +258,26 @@ def _diff_runs(args: argparse.Namespace) -> int:
         for i, session in enumerate(side):
             if session.snapshot is None:
                 raise SystemExit(f"{path}: session {i} has no profile data")
+    return compare_run_sets(args, args.files, a, b)
+
+
+def _without(what: Callable[[Session], bool], a: list[Session], b: list[Session]) -> list[str]:
+    """The runs for which @p what does not hold, by name."""
+    return [f"run {i} of {name}" if len(side) > 1 else name for name, side in (("A", a), ("B", b)) for i, s in enumerate(side, 1) if not what(s)]
+
+
+def check_data(args: argparse.Namespace, a: list[Session], b: list[Session]) -> None:
+    """Exit, saying why, when the runs lack what ``--cpu`` or ``--functions`` compares."""
+    from .cpu import has_cpu_data
+
+    if args.cpu and (lacking := _without(has_cpu_data, a, b)):
+        raise SystemExit(f"--cpu needs CPU data in every run: record them with WAGGLE_SOURCES=sampling, roofline or numa (none in {', '.join(lacking)})")
+    if args.functions and (lacking := _without(lambda s: "sampling" in (s.extensions.get("cpu") or {}), a, b)):
+        raise SystemExit(f"--functions needs samples in every run: record them with WAGGLE_SOURCES=sampling (none in {', '.join(lacking)})")
+
+
+def compare_run_sets(args: argparse.Namespace, names: Sequence[str], a: list[Session], b: list[Session], notes: Sequence[str] = ()) -> int:
+    """Print the comparison of two sets of runs, called @p names, and give back the exit code."""
     single = [name for name, side in (("A", a), ("B", b)) if len(side) < 2]
     if single and args.fail_above is not None:
         raise SystemExit(f"--fail-above with --runs needs at least two runs on each side; only one in {' and '.join(single)}")
@@ -255,9 +285,9 @@ def _diff_runs(args: argparse.Namespace) -> int:
     from .cpu import has_cpu_data
 
     found = comparability(a, b)
-    lacking = [f"run {i} of {name}" for name, side in (("A", a), ("B", b)) for i, s in enumerate(side, 1) if not has_cpu_data(s)]
-    if lacking and args.cpu:
-        raise SystemExit(f"--cpu needs CPU data in every run: record them with WAGGLE_SOURCES=sampling, roofline or numa (none in {', '.join(lacking)})")
+    found.notes[:0] = notes
+    check_data(args, a, b)
+    lacking = _without(has_cpu_data, a, b)
     if lacking and len(lacking) < len(a) + len(b) and args.format == "text" and not args.functions:
         found.notes.append(f"There is no CPU section, as it needs CPU data in every run: none in {', '.join(lacking)}.")
     first = order_of_runs(a, b)
@@ -269,7 +299,7 @@ def _diff_runs(args: argparse.Namespace) -> int:
         )
     counts = [f"{len(side)} run{'s' if len(side) > 1 else ''}" for side in (a, b)]
     interleaved = ", interleaved with A's" if first == "" and not single else ""
-    _say(args, [f"A: {args.files[0]}, {counts[0]}", f"B: {args.files[1]}, {counts[1]}{interleaved}"], found)
+    _say(args, [f"A: {names[0]}, {counts[0]}", f"B: {names[1]}, {counts[1]}{interleaved}"], found)
 
     rows = [r for r in compare_runs([s.snapshot for s in a], [s.snapshot for s in b]) if name_matches(r.name, args.filter)]
     if args.functions:
@@ -335,14 +365,7 @@ def _compare_functions(args: argparse.Namespace, a: list[Session], b: list[Sessi
     """Print each function's CPU time in the runs of @p a and of @p b, one or more a side."""
     from .cpu import functions_diff
 
-    lacking = [
-        f"run {i} of {name}" if len(side) > 1 else name
-        for name, side in (("A", a), ("B", b))
-        for i, s in enumerate(side, 1)
-        if "sampling" not in (s.extensions.get("cpu") or {})
-    ]
-    if lacking:
-        raise SystemExit(f"--functions needs samples in every run: record them with WAGGLE_SOURCES=sampling (none in {', '.join(lacking)})")
+    check_data(args, a, b)
     rows, problems = functions_diff(a, b, args.zone)
     if args.zone is not None and not rows:
         raise SystemExit(f"no samples in zone {args.zone!r} on either side")

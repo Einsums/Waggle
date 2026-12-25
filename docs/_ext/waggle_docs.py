@@ -4,8 +4,8 @@
 """Directives that render tables from Waggle itself, so the documentation cannot drift from it.
 
 ``.. waggle-keymap::`` renders the viewer's keys from ``waggle.app.KEYMAP``, the same list the
-bindings and the in-app help come from. ``.. waggle-cli:: viewer|report|diff|cpu`` renders the
-command's ``--help`` from its argument parser.
+bindings and the in-app help come from. ``.. waggle-cli:: viewer|report|diff|bench|cpu|calibrate``
+renders the command's ``--help`` from its argument parser.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ class KeymapDirective(SphinxDirective):
 
 
 class CliDirective(SphinxDirective):
-    """The ``--help`` of ``waggle`` (the viewer), ``waggle report``, ``waggle diff`` or ``waggle cpu``."""
+    """The ``--help`` of ``waggle`` (the viewer) or of one of its subcommands."""
 
     required_arguments = 1
 

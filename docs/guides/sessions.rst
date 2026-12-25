@@ -85,7 +85,8 @@ Several runs of each side
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 One run of each program cannot tell a change from the difference between two runs of the same program.
-Save several of each, taking turns, one file per side:
+`waggle bench`_ runs both programs several times and compares the runs.
+To save them yourself, take turns and use one file per side:
 
 .. code-block:: bash
 
@@ -167,6 +168,37 @@ The names are the ones each program saved with its samples, so the comparison wo
 For two sessions a change is marked when it is more than chance would move the sample counts, which says nothing of how much the program varies from run to run.
 With ``--runs`` a function follows the rule for zones instead: every run of one side beats every run of the other.
 ``--fail-above`` checks the zones' times, here as elsewhere.
+
+``waggle bench``
+----------------
+
+.. waggle-cli:: bench
+
+Is this build faster than that one?
+
+.. code-block:: console
+
+    $ waggle bench "./old-build/program --size 100" "./new-build/program --size 100"
+
+It runs the two in turns, each time in a new process, and prints what ``waggle diff --runs`` would.
+Each is a command in quotes, run without a shell, so two variants of one program are two commands with different arguments.
+Any program that uses Waggle will do, and nothing in it has to change.
+
+- The first run of each is a warm-up and does not count: it loads the program from disk, and shows a command that does not work before the rounds start.
+- The order swaps from round to round (A B, B A, A B), so a machine that slowly warms up costs both sides nearly the same.
+- It stops when the machine is on battery power, where timings mislead, and compares the rounds completed before that; ``--on-battery`` goes on regardless.
+- It stops when a program fails or saves no session, and shows the end of its output.
+- Ctrl-C ends it early and compares the rounds completed so far.
+
+The exit code is 1 when it stopped early or a check such as ``--fail-above`` failed, and 130 after Ctrl-C.
+Settings in the environment, such as ``WAGGLE_SOURCES``, reach both programs.
+``--functions`` turns the ``sampling`` source on by itself, and no text report is written unless ``WAGGLE_REPORT`` is set.
+
+It never builds anything, and it cannot see which libraries a program loads: two builds that both find the same installed library compare it with itself.
+Where the libraries record their commits, the lines above the table say which differ.
+
+Compare programs that do the same amount of work.
+Times are totals for the run, so a program that chooses its own number of repetitions looks slower whenever it chose more.
 
 Recording a live stream
 =======================
