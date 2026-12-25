@@ -428,6 +428,27 @@ def compare_runs(a: Sequence[ProfileSnapshot], b: Sequence[ProfileSnapshot]) -> 
 
 
 @dataclass
+class BenchmarkRow(RunSets):
+    """The time of one call of a benchmark in each run, in nanoseconds."""
+
+    def large_enough(self, min_ms: float) -> bool:
+        """Always: a benchmark was timed for as long as it takes, however short a call is."""
+        return True
+
+
+def compare_benchmarks(a: Sequence[dict[str, dict]], b: Sequence[dict[str, dict]]) -> list[BenchmarkRow]:
+    """The benchmarks every run of both sides has, in the order they ran; each run is its results by name."""
+    names = [name for name in a[0] if all(name in run for run in (*a, *b))]
+    return [BenchmarkRow(name, [run[name]["ns"] for run in a], [run[name]["ns"] for run in b]) for name in names]
+
+
+def same_work(runs: Sequence[dict[str, dict]]) -> bool:
+    """Whether the runs called the same benchmarks equally often, so that their totals can be compared."""
+    work = [{name: (r["warmup"], r["calls"], r["batches"]) for name, r in run.items()} for run in runs]
+    return all(w == work[0] for w in work)
+
+
+@dataclass
 class CounterSummary:
     cycles: int = 0
     instructions: int = 0

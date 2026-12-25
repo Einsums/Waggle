@@ -46,6 +46,14 @@ meta = {"hostname": "air", "executable": name, "start_time": f"2026-12-25T10:{le
 zone = {"name": "gemm", "call_count": 1, "exclusive_ms": ms, "inclusive_ms": ms, "children": []}
 session = {"format": "waggle-session", "version": 1, "label": name, "meta": meta, "threads": {"0": {"name": "main", "children": [zone]}},
            "extensions": {"environment": {k: v for k, v in os.environ.items() if k.startswith("WAGGLE_")}}}
+for flag in flags:
+    if flag.startswith("bench="):
+        # Its own choice of calls, unless there is a plan: different in every run, as real ones are.
+        plan = os.environ.get("WAGGLE_BENCH_PLAN")
+        fixed = {line.split(" ", 3)[3]: line.split(" ")[:3] for line in Path(plan).read_text().splitlines()} if plan else {}
+        session["extensions"]["benchmarks"] = [
+            dict(zip(("warmup", "calls", "batches"), map(int, fixed.get(b, (2, 100 + len(runs), 10)))), name=b, ns=ms, min_ns=ms, max_ns=ms)
+            for b in flag[6:].split(",")]
 if "samples" in flags:
     session["extensions"]["cpu"] = {"sampling": {"rate_hz": 1000}}
 Path(os.environ["WAGGLE_SAVE"]).write_text(json.dumps({"sessions": [session] * (2 if "twice" in flags else 1)}))
@@ -172,6 +180,25 @@ def test_what_the_programs_are_run_with(bench, tmp_path, monkeypatch):
     assert environment("--functions")["WAGGLE_SOURCES"] == "sampling"
     monkeypatch.setenv("WAGGLE_REPORT", "1")
     assert environment()["WAGGLE_REPORT"] == "1"
+
+
+def test_every_run_makes_the_calls_the_first_program_chose(bench, tmp_path):
+    prefix = tmp_path / "kept"
+    _, out, _ = bench("100 bench=dot,axpy", "120 bench=dot,axpy,new", "--rounds", "2", "--save", str(prefix), "--format", "json")
+    assert [(row["name"], row["b_ns"]) for row in json.loads(out)] == [("dot", 120), ("axpy", 120)]
+    calls = [
+        {b["name"]: b["calls"] for b in session["extensions"]["benchmarks"]}
+        for side in "ab"
+        for session in json.loads((tmp_path / f"kept-{side}.json").read_text())["sessions"]
+    ]
+    # A's warm-up was the first run of all, B's the second.
+    assert calls == [{"dot": 100, "axpy": 100}] * 2 + [{"dot": 100, "axpy": 100, "new": 101}] * 2
+
+
+def test_different_benchmarks_are_noticed_before_the_rounds(bench):
+    with pytest.raises(SystemExit, match="the same benchmarks"):
+        bench("100 samples bench=dot", "100 samples bench=dot,new", "--functions")
+    assert bench.runs() == ["old", "new"]
 
 
 def test_missing_samples_are_noticed_before_the_rounds(bench):

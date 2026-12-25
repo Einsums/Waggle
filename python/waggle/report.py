@@ -18,7 +18,20 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
-from .analysis import MIN_CHANGE_PCT, RunSets, RunsRow, aggregate_flat, chance_of_separation, compare_runs, compare_snapshots, name_matches, walk
+from .analysis import (
+    MIN_CHANGE_PCT,
+    BenchmarkRow,
+    RunSets,
+    RunsRow,
+    aggregate_flat,
+    chance_of_separation,
+    compare_benchmarks,
+    compare_runs,
+    compare_snapshots,
+    name_matches,
+    same_work,
+    walk,
+)
 from .conditions import Comparability, comparability, describe, order_of_runs
 from .session import Session, read_session_file, session_from_dict
 
@@ -70,7 +83,7 @@ def add_comparison_arguments(parser: argparse.ArgumentParser) -> None:
         "--fail-above",
         type=float,
         metavar="PCT",
-        help="exit 1 if any zone's exclusive time grew by more than PCT percent (zones under --min-ms ignored)",
+        help="exit 1 if any zone's exclusive time grew by more than PCT percent (zones under --min-ms ignored), or, with several runs of each, any benchmark's time per call",
     )
     parser.add_argument("--min-ms", type=float, default=1.0, help="ignore zones below this in A for --fail-above; with several runs of each, mark none below it on both sides (default: 1)")
     parser.add_argument(
@@ -194,13 +207,13 @@ def _say(args: argparse.Namespace, heading: list[str], found: Comparability) -> 
             print(line, file=sys.stderr)
 
 
-def _exit_code(args: argparse.Namespace, found: Comparability, grew: list[tuple[str, float]]) -> int:
-    """1, saying why, when a check the arguments ask for fails; @p grew has the zones that slowed
-    down by more than ``--fail-above``, in percent."""
+def _exit_code(args: argparse.Namespace, found: Comparability, grew: list[tuple[str, float]], what: str = "zone") -> int:
+    """1, saying why, when a check the arguments ask for fails; @p grew has the zones, or whatever
+    @p what says, that slowed down by more than ``--fail-above``, in percent."""
     sys.stdout.flush()  # so that what follows on standard error comes after it in a log
     if grew:
         names = ", ".join(f"{name} (+{pct:.1f}%)" for name, pct in grew[:10])
-        print(f"{len(grew)} zone(s) grew by more than {args.fail_above:g}%: {names}", file=sys.stderr)
+        print(f"{len(grew)} {what}(s) grew by more than {args.fail_above:g}%: {names}", file=sys.stderr)
     unfair = args.strict and bool(found.warnings)
     if unfair:
         print(f"--strict: {len(found.warnings)} reason(s) these runs may not be comparable", file=sys.stderr)
@@ -230,6 +243,8 @@ def diff_sessions(args: argparse.Namespace) -> int:
             raise SystemExit(f"{args.files[0]} holds one session; give a second file")
         a, b = (_pick(sessions, w) for w in (args.sessions or ("0", "-1")))
     found = comparability([a], [b])
+    if a.benchmarks and b.benchmarks and not same_work([a.benchmarks, b.benchmarks]):
+        found.warnings.append(f"{_OTHER_WORK}; --runs compares the time of one call")
     _say(args, _heading(a, b), found)
     if args.functions:
         _compare_functions(args, [a], [b])
@@ -239,12 +254,16 @@ def diff_sessions(args: argparse.Namespace) -> int:
 
 
 def _ms(value: float) -> str:
-    """Milliseconds to about four digits."""
+    """Milliseconds, or nanoseconds, to about four digits."""
     return f"{value:.{0 if value >= 1000 else 1 if value >= 100 else 2 if value >= 10 else 3}f}"
 
 
 def _count(value: float) -> str:
     return f"{value:.0f}" if value >= 10 else f"{value:.2g}"
+
+
+#: Why totals say nothing about two sides' speed.
+_OTHER_WORK = "The runs called their benchmarks a different number of times, so the totals of zones and functions differ whatever the speed"
 
 
 def _diff_runs(args: argparse.Namespace) -> int:
@@ -270,6 +289,8 @@ def check_data(args: argparse.Namespace, a: list[Session], b: list[Session]) -> 
     """Exit, saying why, when the runs lack what ``--cpu`` or ``--functions`` compares."""
     from .cpu import has_cpu_data
 
+    if (args.cpu or args.functions) and any(s.benchmarks.keys() != a[0].benchmarks.keys() for s in (*a, *b)):
+        raise SystemExit("--cpu and --functions compare totals, so every run has to have the same benchmarks; pick them with the program's --filter")
     if args.cpu and (lacking := _without(has_cpu_data, a, b)):
         raise SystemExit(f"--cpu needs CPU data in every run: record them with WAGGLE_SOURCES=sampling, roofline or numa (none in {', '.join(lacking)})")
     if args.functions and (lacking := _without(lambda s: "sampling" in (s.extensions.get("cpu") or {}), a, b)):
@@ -297,17 +318,61 @@ def compare_run_sets(args: argparse.Namespace, names: Sequence[str], a: list[Ses
             f"Every {first} run came before every {second} run, so a machine that warmed up or slowed down in between "
             f"would look like a change. Interleave them: A, B, A, B."
         )
+    of_a, of_b = [s.benchmarks for s in a], [s.benchmarks for s in b]
+    benchmarks = compare_benchmarks(of_a, of_b) if all((*of_a, *of_b)) else []
+    comparable = not any((*of_a, *of_b)) or same_work([*of_a, *of_b])
+    if not comparable:
+        if args.cpu or args.functions:
+            raise SystemExit(f"{_OTHER_WORK}; 'waggle bench' makes them the same")
+        found.notes.append(f"{_OTHER_WORK}, and are left out. 'waggle bench' makes them the same.")
+        compared = {r.name for r in benchmarks}
+        if alone := [name for name in dict.fromkeys(name for run in (*of_a, *of_b) for name in run) if name not in compared]:
+            found.notes.append(f"Not in every run, so not compared: {', '.join(alone)}")
     counts = [f"{len(side)} run{'s' if len(side) > 1 else ''}" for side in (a, b)]
     interleaved = ", interleaved with A's" if first == "" and not single else ""
     _say(args, [f"A: {names[0]}, {counts[0]}", f"B: {names[1]}, {counts[1]}{interleaved}"], found)
 
     rows = [r for r in compare_runs([s.snapshot for s in a], [s.snapshot for s in b]) if name_matches(r.name, args.filter)]
+    benchmarks = [r for r in benchmarks if name_matches(r.name, args.filter)]
+    checked, what = (benchmarks, "benchmark") if any((*of_a, *of_b)) else (rows, "zone")
     if args.functions:
         _compare_functions(args, a, b)
+    elif what == "benchmark" and not args.cpu:
+        _compare_benchmarks(args, len(a), len(b), benchmarks)
+        if comparable and args.format == "text":
+            print()
+            _compare_runs(args, a, b, rows)
     else:
         _compare_runs(args, a, b, rows)
-    grew = [(r.name, r.delta_pct) for r in rows if r.marked(args.min_ms) and r.delta_pct is not None]
-    return _exit_code(args, found, [g for g in grew if args.fail_above is not None and g[1] > args.fail_above])
+    grew = [(r.name, r.delta_pct) for r in checked if r.marked(args.min_ms) and r.delta_pct is not None]
+    return _exit_code(args, found, [g for g in grew if args.fail_above is not None and g[1] > args.fail_above], what)
+
+
+def _by_chance(compared: str, count: int, runs_a: int, runs_b: int) -> str:
+    """What was compared, and how many of the @p count marks mean nothing."""
+    if min(runs_a, runs_b) < 2:
+        return f"{compared} compared; none is marked, as a single run has no measure of noise."
+    return f"{compared} compared; chance alone would mark up to about {_count(count * chance_of_separation(runs_a, runs_b))} of them."
+
+
+def _compare_benchmarks(args: argparse.Namespace, runs_a: int, runs_b: int, rows: list[BenchmarkRow]) -> None:
+    """Print the time of one call of each benchmark, over @p runs_a and @p runs_b runs."""
+    summary = _by_chance(f"{len(rows)} benchmark(s)", len(rows), runs_a, runs_b)
+    shown = sorted(rows, key=lambda r: -abs(r.delta_pct or 0))[: args.top] if args.top else rows
+    if args.format == "text":
+        print(f"Time of one call: {summary}\n\n{_text_runs(shown, args.min_ms, 'median ns', _ms, heading='benchmark')}")
+        return
+    print(summary, file=sys.stderr)
+    _emit(
+        [
+            {"delta_ns": r.delta, "delta_pct": r.delta_pct, "significant": r.marked(args.min_ms),
+             "a_ns": r.median_a, "a_min_ns": min(r.a), "a_max_ns": max(r.a),
+             "b_ns": r.median_b, "b_min_ns": min(r.b), "b_max_ns": max(r.b), "name": r.name}
+            for r in shown
+        ],
+        ["delta_ns", "delta_pct", "significant", "a_ns", "a_min_ns", "a_max_ns", "b_ns", "b_min_ns", "b_max_ns", "name"],
+        args.format,
+    )  # fmt: skip
 
 
 def _compare_runs(args: argparse.Namespace, a: list[Session], b: list[Session], rows: list[RunsRow]) -> None:
@@ -315,10 +380,7 @@ def _compare_runs(args: argparse.Namespace, a: list[Session], b: list[Session], 
     from .cpu import cpu_diff_runs, has_cpu_data
 
     def by_chance(compared: int, what: str) -> str:
-        line = f"{compared} {what} of at least {args.min_ms:g} ms compared; "
-        if min(len(a), len(b)) < 2:
-            return line + "none is marked, as a single run has no measure of noise."
-        return line + f"chance alone would mark up to about {_count(compared * chance_of_separation(len(a), len(b)))} of them."
+        return _by_chance(f"{compared} {what} of at least {args.min_ms:g} ms", compared, len(a), len(b))
 
     summary = by_chance(sum(r.large_enough(args.min_ms) for r in rows), "zone(s)")
     shown = rows[: args.top] if args.top else rows

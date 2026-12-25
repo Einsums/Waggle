@@ -334,3 +334,68 @@ def test_cpu_csv_holds_only_the_table_and_checks_still_apply(diff):
     code, out, err = diff(*sets, "--cpu", "--format", "csv", "--fail-above", "10")
     assert {r["metric"] for r in csv.DictReader(io.StringIO(out))} == {"time_ms", "gflops"}
     assert code == 1 and "chance alone" in err and "gemm (+100.0%)" in err
+
+
+def bench_run(minute, calls=100, **ns):
+    """A run whose benchmarks take the given nanoseconds a call, in zones of @p calls calls."""
+    session = run(minute, **{name: time * calls / 1e6 for name, time in ns.items()})
+    session["extensions"]["benchmarks"] = [
+        {"name": name, "ns": time, "min_ns": time, "max_ns": time, "calls": calls, "batches": 10, "warmup": 2} for name, time in ns.items()
+    ]
+    return session
+
+
+def bench_sides(a_ns, b_ns, a_calls=100, b_calls=100):
+    return ([bench_run(2 * i, a_calls, dot=ns, axpy=50) for i, ns in enumerate(a_ns)],
+            [bench_run(2 * i + 1, b_calls, dot=ns, axpy=50) for i, ns in enumerate(b_ns)])  # fmt: skip
+
+
+def test_benchmarks_are_compared_by_the_time_of_a_call(diff):
+    code, out, err = diff(*bench_sides([100, 101, 102], [90, 91, 92]), "--format", "json")
+    assert code == 0
+    dot, axpy = json.loads(out)
+    # However short: --min-ms is about zones.
+    assert (dot["name"], dot["a_ns"], dot["b_ns"], dot["significant"]) == ("dot", 101, 91, True)
+    assert not axpy["significant"]
+    assert "2 benchmark(s) compared; chance alone would mark up to about 0.2 of them." in err
+
+
+def test_the_benchmarks_come_before_the_zones(diff):
+    _, out, _ = diff(*bench_sides([100, 101, 102], [90, 91, 92]))
+    assert "-9.9%* 101.0 (100.0-102.0) 91.00 (90.00-92.00) dot" in " ".join(out.split())
+    assert out.index("Time of one call") < out.index("zone(s) of at least 1 ms compared")
+
+
+def test_totals_of_different_work_are_left_out(diff):
+    # The faster program made more calls, and its zones took longer for it.
+    sides = bench_sides([100, 101, 102], [90, 91, 92], b_calls=20000)
+    code, out, _ = diff(*sides, "--fail-above", "5")
+    assert code == 0
+    assert "a different number of times" in out and "zone(s)" not in out
+    assert "%*" in out
+    for option in ("--cpu", "--functions"):
+        with pytest.raises(SystemExit):
+            diff(*sides, option)
+
+
+def test_a_check_looks_at_the_benchmarks(diff):
+    code, _, err = diff(*bench_sides([100, 101, 102], [120, 121, 122]), "--fail-above", "10")
+    assert code == 1
+    assert "1 benchmark(s) grew by more than 10%: dot (+19.8%)" in err
+
+
+def test_a_benchmark_only_one_side_has_is_named(diff):
+    a, b = bench_sides([100, 101], [100, 101])
+    for i, session in enumerate(b):
+        b[i] = bench_run(2 * i + 1, dot=100, new=5)
+    _, out, _ = diff(a, b)
+    assert "Not in every run, so not compared: axpy, new" in out
+    assert "1 benchmark(s) compared" in out
+
+
+def test_two_sessions_of_different_work_are_warned_about(tmp_path, capsys):
+    paths = [tmp_path / "a.json", tmp_path / "b.json"]
+    for path, session in zip(paths, (bench_run(0, 100, dot=100), bench_run(1, 200, dot=100))):
+        path.write_text(json.dumps(session))
+    assert main(["diff", *map(str, paths), "--strict"]) == 1
+    assert "--runs compares the time of one call" in capsys.readouterr().out

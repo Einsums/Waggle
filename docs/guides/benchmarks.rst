@@ -75,9 +75,19 @@ Options
     How long to time each, 0.2 by default.
 
 ``WAGGLE_BENCH_PLAN`` names a file that fixes the work, with a line ``warmup calls batches name`` for each benchmark.
-Without it two runs time different numbers of calls, so compare their times per call and not the totals of their zones.
+Without it two runs time different numbers of calls, and the totals of their zones say nothing about speed.
 
-With ``WAGGLE_SAVE`` set, the session holds the results under ``benchmarks`` (:doc:`/reference/formats`).
+Comparing two builds
+====================
+
+.. code-block:: console
+
+    $ waggle bench ./old-build/bench_dot ./new-build/bench_dot
+
+This runs the two in turns, makes every run do the same calls, and compares the time of one call; :doc:`sessions` describes it.
+To compare with a commit from before the benchmark existed, build the benchmark's source against the old library.
+
+With ``WAGGLE_SAVE`` set, a run's session holds the results under ``benchmarks`` (:doc:`/reference/formats`), and ``waggle diff --runs`` compares them.
 
 A screen, not proof
 ===================

@@ -74,6 +74,12 @@ class Session:
     #: What libraries added to the session, by namespaced key (``einsums.compute_graphs``).
     extensions: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def benchmarks(self) -> dict[str, dict[str, Any]]:
+        """The results of the program's ``<Waggle/Bench.hpp>`` benchmarks, by name."""
+        found = self.extensions.get("benchmarks")
+        return {b["name"]: b for b in found} if isinstance(found, list) else {}
+
     def record_snapshot(self, snap: ProfileSnapshot) -> None:
         self.snapshot = snap
         for name, ms in exclusive_by_name(snap).items():

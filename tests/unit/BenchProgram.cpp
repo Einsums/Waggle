@@ -22,12 +22,25 @@ double dot(std::vector<double> const &x, std::vector<double> const &y) {
 
 int main(int argc, char **argv) {
     waggle::bench::Bench bench(argc, argv);
+    int                  repeat = 1; // --slow makes the longer dot product do its work four times
     for (int i = 1; i < argc; ++i) {
-        std::printf("left for the program: %s\n", argv[i]);
+        if (std::string_view(argv[i]) == "--slow") {
+            repeat = 4;
+        } else {
+            std::printf("left for the program: %s\n", argv[i]);
+        }
     }
     for (std::size_t const n : {64, 1024}) {
         std::vector<double> const x(n, 1.5), y(n, 2.0);
-        bench.run(fmt::format("dot \"N\"={}", n), [&] { return dot(x, y); },
+        bench.run(fmt::format("dot \"N\"={}", n),
+                  [&] {
+                      double sum = 0;
+                      for (int i = 0; i < (n > 64 ? repeat : 1); ++i) {
+                          waggle::bench::keep(x);
+                          sum += dot(x, y);
+                      }
+                      return sum;
+                  },
                   {.flops = 2.0 * static_cast<double>(n), .bytes = 16.0 * static_cast<double>(n)});
     }
     std::vector<double> const x(1024, 1.5);

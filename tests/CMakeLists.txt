@@ -321,10 +321,15 @@ add_executable(waggle_BenchProgram_test unit/BenchProgram.cpp)
 target_link_libraries(waggle_BenchProgram_test PRIVATE Waggle::waggle)
 add_dependencies(waggle_tests waggle_BenchProgram_test)
 if(Python3_Interpreter_FOUND)
+  if(WAGGLE_BUILD_PYTHON)
+    set(_waggle_bench_python_path "${_waggle_python_dir}")
+  else()
+    set(_waggle_bench_python_path "${PROJECT_SOURCE_DIR}/python")
+  endif()
   add_test(NAME ${WAGGLE_TEST_PREFIX}BenchSession COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench_session.py
                                                           $<TARGET_FILE:waggle_BenchProgram_test>
   )
-  set_tests_properties(${WAGGLE_TEST_PREFIX}BenchSession PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "bench: the session is as expected")
+  set_tests_properties(${WAGGLE_TEST_PREFIX}BenchSession PROPERTIES ENVIRONMENT "PYTHONPATH=${_waggle_bench_python_path}" TIMEOUT 300 PASS_REGULAR_EXPRESSION "bench: the session is as expected")
 endif()
 
 # A second, separately built copy of the collector, for the test that loads two at once. Its sources

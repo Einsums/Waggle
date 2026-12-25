@@ -27,6 +27,9 @@ from . import report
 from .conditions import ran_on_battery
 from .session import SESSION_FORMAT, SESSION_FORMAT_VERSION, Session, read_session_file, session_from_dict
 
+#: The file in the working directory that holds how often to call each benchmark.
+PLAN = "plan"
+
 #: Lines of a failed program's output to show.
 OUTPUT_LINES = 20
 
@@ -86,6 +89,8 @@ def _run_once(side: _Side, args: argparse.Namespace, directory: Path) -> tuple[d
     env.setdefault("WAGGLE_REPORT", "0")  # or each run would write profile.txt here
     if args.functions:
         env.setdefault("WAGGLE_SOURCES", "sampling")
+    if (directory / PLAN).exists():
+        env["WAGGLE_BENCH_PLAN"] = str(directory / PLAN)
     start = time.monotonic()
     try:
         with output.open("wb") as out:
@@ -121,6 +126,18 @@ def _tell(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
+def _write_plan(path: Path, warm: list[dict[str, Any]]) -> None:
+    """Fix how often every later run calls each ``<Waggle/Bench.hpp>`` benchmark at what the first
+    program chose for itself in its warm-up run, @p warm, and the second where only it has one. Left
+    to themselves two runs do different amounts of work, and their totals say nothing."""
+    found = {}
+    for record in reversed(warm):
+        found |= session_from_dict(record, "s0").benchmarks
+    if found:
+        lines = [f"{b['warmup']} {b['calls']} {b['batches']} {name}\n" for name, b in found.items()]
+        path.write_text("".join(lines), encoding="utf-8")
+
+
 def _take_turns(sides: tuple[_Side, _Side], args: argparse.Namespace, directory: Path) -> int:
     """Run the rounds, keeping those complete; 0, or the exit code for having stopped early."""
     on_battery = "is on battery, where timings mislead; plug it in, or give --on-battery"
@@ -134,6 +151,7 @@ def _take_turns(sides: tuple[_Side, _Side], args: argparse.Namespace, directory:
             if not args.on_battery and ran_on_battery(session_from_dict(record, "s0")):
                 raise SystemExit(f"The machine {on_battery}.")
         report.check_data(args, *([session_from_dict(record, "s0")] for record in warm))
+        _write_plan(directory / PLAN, warm)
         _tell(f"{args.rounds} rounds, about {max(1, round(each * args.rounds))} s")
         for i in range(args.rounds):
             done, took = {}, {}

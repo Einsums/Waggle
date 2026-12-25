@@ -143,6 +143,24 @@ A share of samples is set against the uncertainty of the sample counts instead, 
 The spread is what varied inside each run, not from one run to the next: a run slowed as a whole, by heat or by another program, can still be marked, so compare several runs with ``--runs`` before relying on a small change.
 ``--cpu`` gives the CPU section alone, in any ``--format``, with ``--runs`` or without.
 
+Benchmarks
+~~~~~~~~~~
+
+When the runs hold results of ``<Waggle/Bench.hpp>`` (:doc:`benchmarks`), ``--runs`` compares the time of one call of each, before the zones:
+
+.. code-block:: text
+
+    Time of one call: 2 benchmark(s) compared; chance alone would mark up to about 0.0012 of them.
+
+     change  A median ns (min-max)  B median ns (min-max)  benchmark
+     -8.1%*    105.2 (104.8-106.0)    96.70 (96.10-97.90)  dot N=256
+     +0.4%     402.1 (398.8-409.5)    403.7 (399.0-411.2)  dot N=1024
+
+The rule for a mark is the same, without ``--min-ms``.
+``--fail-above`` then checks the benchmarks and not the zones, and ``--format csv`` and ``json`` give the benchmarks alone.
+Left to itself a benchmark chooses how many calls to make, and more calls take longer whatever the speed.
+So where the runs did not make the same calls the zones are left out; `waggle bench`_ sees to it that they do.
+
 Functions
 ~~~~~~~~~
 
@@ -197,8 +215,11 @@ Settings in the environment, such as ``WAGGLE_SOURCES``, reach both programs.
 It never builds anything, and it cannot see which libraries a program loads: two builds that both find the same installed library compare it with itself.
 Where the libraries record their commits, the lines above the table say which differ.
 
-Compare programs that do the same amount of work.
-Times are totals for the run, so a program that chooses its own number of repetitions looks slower whenever it chose more.
+Programs written with ``<Waggle/Bench.hpp>`` (:doc:`benchmarks`) are compared by the time of one call, before their zones.
+Every run makes the calls that A chose in its warm-up, so the totals of zones and functions can be compared too.
+
+Other programs have to do the same amount of work on both sides.
+Zones are compared by their total time in the run, so a program that chooses its own number of repetitions looks slower whenever it chose more.
 
 Recording a live stream
 =======================

@@ -4,7 +4,8 @@
 # ----------------------------------------------------------------------------------------------
 
 """A benchmark program end to end: run tests/unit/BenchProgram.cpp and check its options, the
-``benchmarks`` section of the session it saves, and that the zones hold the calls the section says.
+``benchmarks`` section of the session it saves, and that the zones hold the calls the section says;
+then compare it with a slower version of itself under ``waggle bench``.
 
 Usage: bench_session.py <waggle_BenchProgram_test>. Prints "bench: the session is as expected" on
 success, which ctest requires.
@@ -32,6 +33,19 @@ def run(program: str, *args: str, code: int = 0, **env: str) -> subprocess.Compl
     out = subprocess.run([program, *args], env={**os.environ, "WAGGLE_REPORT": "0", **env}, capture_output=True, text=True, check=False)
     check(out.returncode == code, f"{args} exited with {out.returncode}: {out.stdout}{out.stderr}")
     return out
+
+
+def compare(program: str, directory: Path) -> None:
+    """One benchmark of three does four times the work; every run makes the same calls."""
+    quick = f'"{program}" --min-time 0.02'
+    out = run(sys.executable, "-m", "waggle", "bench", quick, f"{quick} --slow", "--rounds", "3", "--on-battery", "--format", "json", "--save", str(directory / "kept"))
+    rows = {row["name"]: row for row in json.loads(out.stdout)}
+    check(list(rows) == NAMES, f"waggle bench compared {list(rows)}")
+    slow = rows.pop(NAMES[1])
+    check(slow["significant"] and 100 < slow["delta_pct"], f"four times the work was not found: {slow}")
+    runs = [s for side in "ab" for s in json.loads((directory / f"kept-{side}.json").read_text())["sessions"]]
+    work = [[(b["name"], b["warmup"], b["calls"], b["batches"]) for b in s["extensions"]["benchmarks"]] for s in runs]
+    check(len(work) == 6 and all(w == work[0] for w in work), f"the runs did different work: {work}")
 
 
 def main() -> None:
@@ -68,6 +82,7 @@ def main() -> None:
 
         run_twice = subprocess.run([program], env={**os.environ, "WAGGLE_BENCH_PLAN": str(Path(directory) / "gone")}, capture_output=True, check=False)
         check(run_twice.returncode != 0, "a plan that cannot be read is ignored")
+        compare(program, Path(directory))
     print("bench: the session is as expected")
 
 
