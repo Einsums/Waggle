@@ -1,0 +1,74 @@
+# ----------------------------------------------------------------------------------------------
+# Copyright (c) The Einsums Developers. All rights reserved.
+# Licensed under the MIT License. See LICENSE.txt in the project root for license information.
+# ----------------------------------------------------------------------------------------------
+
+"""A benchmark program end to end: run tests/unit/BenchProgram.cpp and check its options, the
+``benchmarks`` section of the session it saves, and that the zones hold the calls the section says.
+
+Usage: bench_session.py <waggle_BenchProgram_test>. Prints "bench: the session is as expected" on
+success, which ctest requires.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+NAMES = ['dot "N"=64', 'dot "N"=1024', "zones inside"]
+
+
+def check(condition: bool, what: str) -> None:
+    if not condition:
+        print(f"bench: FAILED: {what}")
+        sys.exit(1)
+
+
+def run(program: str, *args: str, code: int = 0, **env: str) -> subprocess.CompletedProcess:
+    out = subprocess.run([program, *args], env={**os.environ, "WAGGLE_REPORT": "0", **env}, capture_output=True, text=True, check=False)
+    check(out.returncode == code, f"{args} exited with {out.returncode}: {out.stdout}{out.stderr}")
+    return out
+
+
+def main() -> None:
+    program = sys.argv[1]
+    check(run(program, "--list").stdout.splitlines() == NAMES, "--list does not list the benchmarks")
+    some = run(program, "--list", "mine", "--filter=^dot", "--other").stdout.splitlines()
+    check(some == ["left for the program: mine", "left for the program: --other", *NAMES[:2]], f"--filter or the program's own arguments: {some}")
+    check("no benchmark matches" in run(program, "--filter", "nothing").stderr, "a filter that matches nothing says nothing")
+    for bad in (["--filter", "("], ["--min-time", "soon"], ["--min-time"]):
+        check("options:" in run(program, *bad, code=2).stderr, f"{bad} is not explained")
+
+    with tempfile.TemporaryDirectory() as directory:
+        saved, plan = Path(directory) / "run.json", Path(directory) / "plan"
+        # Fixed work for two of them; the third decides for itself.
+        plan.write_text(f"2 5 4 {NAMES[0]}\n3 7 6 {NAMES[2]}\n")
+        out = run(program, "--min-time", "0.001", WAGGLE_SAVE=str(saved), WAGGLE_BENCH_PLAN=str(plan)).stdout
+        session = json.loads(saved.read_text())
+        found = {b["name"]: b for b in session["extensions"]["benchmarks"]}
+        check(list(found) == NAMES, f"the section holds {list(found)}")
+        for b in found.values():
+            check(0 < b["min_ns"] <= b["ns"] <= b["max_ns"], f"the times are out of order: {b}")
+            check(b["name"] in out, f"{b['name']} was not printed")
+        counts = {name: (b["warmup"], b["calls"], b["batches"]) for name, b in found.items()}
+        check(counts[NAMES[0]] == (2, 5, 4) and counts[NAMES[2]] == (3, 7, 6), f"the plan was not followed: {counts}")
+        check(counts[NAMES[1]][1] > 1, f"a short benchmark is timed one call at a time: {counts}")
+        check(found[NAMES[0]]["flops"] == 128 and found[NAMES[0]]["bytes"] == 1024 and "flops" not in found[NAMES[2]], f"the work per call: {found}")
+
+        roots = [node for thread in session["threads"].values() for node in thread["children"]]
+        zones = {node["name"]: node for node in roots}
+        for name in NAMES:
+            check(zones[name]["call_count"] == counts[name][2], f"{name} has {zones[name]['call_count']} zones for {counts[name][2]} batches")
+        inner = [child["call_count"] for zone in (NAMES[2], "warm-up") for child in zones[zone]["children"] if child["name"] == "inner"]
+        check(inner == [7 * 6, 3 * 7], f"the body ran {inner} times, timed and warming up")
+
+        run_twice = subprocess.run([program], env={**os.environ, "WAGGLE_BENCH_PLAN": str(Path(directory) / "gone")}, capture_output=True, check=False)
+        check(run_twice.returncode != 0, "a plan that cannot be read is ignored")
+    print("bench: the session is as expected")
+
+
+main()

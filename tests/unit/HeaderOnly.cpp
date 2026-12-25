@@ -8,5 +8,6 @@
 // kernel) includes these headers, and anything they made the compiler emit would be a weak symbol
 // the linker keeps one copy of for every caller, however that copy was compiled.
 
+#include <Waggle/Bench.hpp>
 #include <Waggle/Waggle.h>
 #include <Waggle/Waggle.hpp>
