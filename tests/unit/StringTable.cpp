@@ -10,10 +10,19 @@
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace waggle;
+
+WAGGLE_NAMESPACE_BEGIN
+/// Holds a table's lock the way a thread adding a string does.
+struct StringTableTestAccess {
+    static auto lock(StringTable &table) { return std::unique_lock(table._mutex); }
+};
+WAGGLE_NAMESPACE_END
 
 TEST_CASE("StringTable interns each string once", "[profiler][stringtable]") {
     StringTable st;
@@ -119,4 +128,54 @@ TEST_CASE("StringTable reads stay valid while another thread interns", "[profile
 
     REQUIRE(held == "stable");
     REQUIRE(st.size() >= 2001);
+}
+
+// Threads replaying small ComputeGraph graphs spent most of their time waiting for this lock: they
+// interned the same few strings again and again, and a shared lock is still a word they all write.
+TEST_CASE("StringTable interns a string the thread knows without the lock", "[profiler][stringtable]") {
+    StringTable    st;
+    uint32_t const known = st.intern("known");
+
+    // Would not return if it took the lock, which this thread holds.
+    auto const held = StringTableTestAccess::lock(st);
+    CHECK(st.intern("known") == known);
+}
+
+TEST_CASE("StringTable keeps the strings a thread knows apart from another table's", "[profiler][stringtable]") {
+    // The second table often gets the first one's address, so the address cannot tell them apart.
+    for (int i = 0; i < 4; ++i) {
+        StringTable st;
+        for (int filler = 0; filler < i; ++filler) {
+            st.intern("filler-" + std::to_string(filler));
+        }
+        uint32_t const id = st.intern("shared name");
+        CHECK(id == static_cast<uint32_t>(i + 1));
+        CHECK(st.get(id) == "shared name");
+    }
+}
+
+TEST_CASE("StringTable gives every thread the same ids when they know more strings than are kept", "[profiler][stringtable]") {
+    StringTable           st;
+    constexpr int         count = 5000; // several times what a thread keeps
+    std::vector<uint32_t> ids(count);
+    for (int i = 0; i < count; ++i) {
+        ids[i] = st.intern("name-" + std::to_string(i));
+    }
+
+    std::atomic<int>         wrong{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 4; ++t) {
+        pool.emplace_back([&] {
+            for (int round = 0; round < 3; ++round) {
+                for (int i = 0; i < count; ++i) {
+                    wrong += st.intern("name-" + std::to_string(i)) == ids[i] ? 0 : 1;
+                }
+            }
+        });
+    }
+    for (auto &thread : pool) {
+        thread.join();
+    }
+    CHECK(wrong == 0);
+    CHECK(st.size() == count + 1);
 }
