@@ -65,6 +65,7 @@ Linux
 =====
 
 Hardware counters, sampling and the roofline counters need ``kernel.perf_event_paranoid`` at 2 or less; Ubuntu sets 4.
+At 1 or less, ``sampling`` also gives the line where each blocked thread waits.
 In a container, the runtime's seccomp profile blocks ``perf_event_open`` unless the container has ``CAP_PERFMON``; the sources' status says which stopped them.
 The ``roofline`` source knows the FLOP events of Intel cores from Broadwell on, without efficiency cores; AMD's and Arm's are to come once checked on real machines.
 A virtual machine often has no PMU: ``sampling`` then samples the CPU clock, and ``roofline`` says it is unavailable.

@@ -126,17 +126,18 @@ def check_waits(program: str, tmp: Path) -> None:
         wait = blocked["waits"][0]
         if not lines_known:
             # A wait that is over before the consumer's next pass has no kind: 10 ms of the 20 ms sleep at most.
-            kind = "lock or condition variable" if kind == "lock" else kind
             check(wait["kind"] == kind and wait["pct"] >= 50.0, f"{name} waits for {blocked['waits']}, not {kind}")
             check(any(kind in row for row in text.splitlines()), f"no row for {name}'s wait in:\n{text}")
             print(f"sampling: {name} took {took:.0f} ms, {blocked['ms']:.0f} of it blocked, {wait['pct']}% seen as {kind}")
             continue
         check(wait["kind"] == kind and wait["pct"] >= 95.0, f"{name} waits for {wait}, not {kind}")
-        check(wait["file"] is not None and Path(wait["file"]).resolve() == SOURCE and wait["line"] == line, f"{name} waits at {wait}, not line {line}")
+        # The C++ library's own lock is inlined from a header with GCC's.
+        place = wait.get("called_from") or wait
+        check(place["file"] is not None and Path(place["file"]).resolve() == SOURCE and place["line"] == line, f"{name} waits at {wait}, not line {line}")
         check(any(kind in row and f"Sampling.cpp:{line}" in row for row in text.splitlines()), f"no row for {name}'s wait in:\n{text}")
         # The samples are still CPU time alone, and every share of them too.
         check(zone["samples"] == sum(z["samples"] for z in ext["zones"] if z["path"][-1] == name), f"{name} has {zone['samples']} samples")
-        print(f"sampling: {name} took {took:.0f} ms, {blocked['ms']:.0f} of it blocked, {kind}, at line {line}")
+        print(f"sampling: {name} took {took:.0f} ms, {blocked['ms']:.0f} of it blocked, {kind}, at line {line}, in {wait['waits_in']}")
     note = "kernel.perf_event_paranoid=1"
     check((note in text) != lines_known and (note in ext["sampling"].get("blocked_note", "")) != lines_known, f"the note is wrong in:\n{text}")
     check(summary["sampling"]["samples"] == sum(z["samples"] for z in summary["zones"]) + summary["no_zone"]["samples"], "samples do not add up")

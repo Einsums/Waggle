@@ -27,8 +27,10 @@ inline constexpr std::size_t kMaxChain = 32;
 
 /// For @ref Sample::call: no system call is known.
 inline constexpr int32_t kNoCall = -1;
+/// Likewise: a futex call as glibc makes it to wait for a mutex, which tells it from other waits.
+inline constexpr int32_t kLockCall = -2;
 
-/// The name of the system call numbered @p call ("futex"), or "syscall N" for one that seldom blocks.
+/// The name of the system call numbered @p call ("futex"; "futex lock" for @ref kLockCall), or "syscall N" for one that seldom blocks.
 auto call_name(int32_t call) -> std::string;
 
 /// Where one thread was when it was sampled, and when.

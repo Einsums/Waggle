@@ -77,10 +77,16 @@ TEST_CASE("Warming up goes on until two batches agree", "[bench]") {
     int          count       = 2;
     Bench        bench(count, arguments);
     std::int64_t calls = 0;
-    // 32, 16, 8, then 4 ms each time: no two agree before the fifth.
+    // Twice as long as the call before, as that one turned out on this machine, for three calls after
+    // the first, then as long again: no two agree before the fifth, however late a sleep wakes.
+    auto       length = std::chrono::steady_clock::duration(std::chrono::milliseconds(1));
     auto const result = bench.run("settle", [&] {
+        auto const start = std::chrono::steady_clock::now();
         ++calls;
-        std::this_thread::sleep_for(std::chrono::milliseconds(calls < 4 ? 64 >> calls : 4));
+        std::this_thread::sleep_until(start + length);
+        if (calls < 5) {
+            length = (calls < 4 ? 2 : 1) * (std::chrono::steady_clock::now() - start);
+        }
     });
     REQUIRE(result);
     CHECK(result->warmup >= 5);

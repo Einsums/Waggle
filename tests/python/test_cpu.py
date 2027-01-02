@@ -244,10 +244,34 @@ def test_the_text_ranks_the_zones_that_waited_and_sums_the_idle_threads_in_a_lin
         ("__ulock_wait", "std::__1::__libcpp_atomic_wait", "atomic"),
         ("__ulock_wait2", "os_unfair_lock_lock", "lock"),
         ("something_new", "", "other"),
+        ("pthread_cond_wait@@GLIBC_2.3.2", "std::condition_variable::wait", "condition variable"),
+        ("pthread_mutex_lock", "std::condition_variable::wait", "lock"),
+        ("__GI___libc_read", "", "i/o"),
+        ("std::thread::join", "", "thread exit"),
+        ("", "std::condition_variable::wait", "condition variable"),
     ],
 )
 def test_a_wait_is_named_by_the_function_it_is_in(function, callee, kind):
     assert kind_of(function, callee) == kind
+
+
+def test_a_name_the_symbolizer_took_from_the_function_before_says_nothing_of_a_wait():
+    """A C library stripped to its exported names blocks in functions that have none."""
+    lock, nap = 0x70, 0x80
+    locations = {
+        lock: Location(lock, "/lib/libc.so.6", lock, (Frame("usleep", "", 0),)),
+        nap: Location(nap, "/lib/libc.so.6", nap, (Frame("clock_nanosleep", "", 0),)),
+        0x60: Location(0x60, "/bin/prog", 0x60, (Frame("take", "/src/r.cpp", 88),)),
+        0x61: Location(0x61, "/bin/prog", 0x61, (Frame("__gthread_mutex_lock", "/inc/gthr.h", 7), Frame("take", "/src/r.cpp", 90))),
+    }
+    saved = symbolize.SavedNames([["0x60", "0x6f", "nothing"], ["0x80", "0x90", "clock_nanosleep"]])
+    # The second look at the lock was over too soon for its system call; the third's line is a header's.
+    waits = Counter({cpu.Waiting(lock, 0x60, lock, "futex lock"): 5, cpu.Waiting(lock, 0x60, lock): 3, cpu.Waiting(0x71, 0x61, 0x71): 2, cpu.Waiting(nap, None, None): 1})
+    rows = cpu.wait_lines(waits, 1.0, Result(locations=locations), saved=saved)
+    assert [(r["kind"], r["samples"], r["line"], r["waits_in"]) for r in rows[:1]] == [("lock", 8, 88, "futex lock")]
+    assert [(r["kind"], r["samples"]) for r in rows[1:]] == [("lock", 2), ("sleep", 1)]
+    # A session without names of its own has the symbolizer's alone.
+    assert cpu.wait_lines(waits, 1.0, Result(locations=locations))[0]["kind"] == "sleep"
 
 
 @pytest.mark.parametrize(

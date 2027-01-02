@@ -22,8 +22,9 @@ import re
 import shutil
 import subprocess
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from statistics import median
 from typing import Any
 
@@ -32,7 +33,7 @@ from .findings import zone_findings
 from .analysis import RunSets, RunsRow, aggregate_flat, numeric_annotation
 from .session import Session
 from .symbolize import KERNEL_START, Location, Result, SavedNames, module_of, own_lines, symbolize
-from .waits import kind_of
+from .waits import UNSURE, kind_of
 
 SCHEMA = "waggle.cpu.summary/1"
 
@@ -167,19 +168,35 @@ def _counts_blocked(ext: dict[str, Any] | None) -> bool:
     return ext is not None and "blocked_samples" in ext["sampling"]
 
 
-def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0) -> list[dict[str, Any]]:
+def _names_by_neighbor(result: Result, saved: SavedNames | None) -> Callable[[int | None], bool]:
+    """Whether an address's name is that of a function beside it: a symbolizer gives one without line
+    information the nearest symbol before it, which in a C library stripped to its exported names is
+    often another function's. The session's own names, where it has any, know where functions end."""
+
+    def by_neighbor(address: int | None) -> bool:
+        location = result.locations.get(address) if address is not None else None
+        return bool(saved) and location is not None and not any(f.line for f in location.frames) and not saved.at(address)
+
+    return by_neighbor
+
+
+def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0, saved: SavedNames | None = None) -> list[dict[str, Any]]:
     """Blocked time by what was waited for and the line that waited, each look worth @p ms, as a
     share of @p waits' time, most first. ``function`` holds the line, and ``waits_in`` is the function
     it called, or the one the thread is stopped in. Of a line inlined from another file, as a library
-    header's is, ``called_from`` is the innermost line in the file of the function that holds the code."""
+    header's is, ``called_from`` is the innermost line in the file of the function that holds the code.
+    @p saved are the names the session saved."""
     total = sum(waits.values())
+    by_neighbor = _names_by_neighbor(result, saved)
+    # A short wait is over before its system call can be read; a longer one at the same address tells it.
+    call_at = {w.at: w.call for w in sorted(waits, key=waits.__getitem__) if w.call}
     lines: Counter[tuple[str, str, int, str, str, tuple[str, str, int] | None]] = Counter()
     for wait, n in waits.items():
         if wait.at is None:
             lines[(NOT_SEEN, "", 0, "", "", None)] += n
             continue
-        stopped = result.locations.get(wait.at, Location(wait.at)).function
-        called = result.locations.get(wait.callee, Location(wait.callee)).function if wait.callee is not None else ""
+        call = wait.call or call_at.get(wait.at, "")
+        stopped, called = ("" if a is None or by_neighbor(a) else result.locations.get(a, Location(a)).function for a in (wait.at, wait.callee))
         # Without a line that led there, the place itself: a thread can block in the program's own
         # code, on a page not yet in memory.
         where = wait.caller if wait.caller is not None else wait.at
@@ -189,7 +206,13 @@ def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0)
         # only line is the pragma's.
         own = next((f for f in location.frames if f.file == location.frames[-1].file), None)
         source = (own.function, own.file, own.line) if own is not None and own is not location.inner else None
-        lines[(kind_of(stopped, called, wait.call), file, line, function, called or stopped, source)] += n
+        kind = kind_of(stopped, called, call)
+        if kind in UNSURE:
+            # The line's own code can be a header's, whose function was inlined there and says more.
+            kind = next((k for f in location.frames[:-1] if (k := kind_of(f.function)) not in UNSURE), kind)
+        if wait.caller is None and not stopped:
+            function = f"{Path(location.module).name}+{location.offset:#x}" if location.module else function
+        lines[(kind, file, line, function, called or stopped or call or function, source)] += n
     rows = []
     for (kind, file, line, function, within, source), n in sorted(lines.items(), key=lambda item: (-item[1], item[0][:5], item[0][5] or ("", "", 0))):
         row = {"kind": kind, "file": file or None, "line": line or None, "function": function, "waits_in": within,
@@ -198,6 +221,11 @@ def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0)
             row["called_from"] = {"function": source[0], "file": source[1] or None, "line": source[2] or None}
         rows.append(row)
     return rows[:top] if top else rows
+
+
+def _saved_names(ext: dict[str, Any] | None) -> SavedNames | None:
+    functions = (ext or {}).get("functions")
+    return SavedNames(functions) if functions else None
 
 
 def _caller_addresses(callers: Counter[tuple[int, int]]) -> set[int]:
@@ -487,6 +515,7 @@ def summary(session: Session, *, symbols: bool = True, machine_file: str | None 
     blocked = _blocked_by_zone(ext) if ext else {}
     workers_blocked = _blocked_by_zone(ext, workers=True) if ext else {}
     look_ms = 1000.0 / ext["sampling"]["rate_hz"] if _counts_blocked(ext) else 0.0
+    saved = _saved_names(ext)
     addresses |= {a for side in (blocked, workers_blocked) for waits in side.values() for a in _wait_addresses(waits)}
     result = _symbols(ext, addresses, symbols and ext is not None) if ext else Result()
 
@@ -533,12 +562,12 @@ def summary(session: Session, *, symbols: bool = True, machine_file: str | None 
             looks = sum(waits.values())
             zone["blocked"] = {"samples": looks, "ms": round(looks * look_ms, 3), "pct": _pct(looks, looks + samples)}
             if symbols and looks:
-                zone["blocked"]["waits"] = wait_lines(waits, look_ms, result, SUMMARY_TOP)
+                zone["blocked"]["waits"] = wait_lines(waits, look_ms, result, SUMMARY_TOP, saved)
             if theirs := workers_blocked.get(name):
                 looks = sum(theirs.values())
                 zone["blocked"]["workers"] = {"samples": looks, "ms": round(looks * look_ms, 3)}
                 if symbols:
-                    zone["blocked"]["workers"]["waits"] = wait_lines(theirs, look_ms, result, SUMMARY_TOP)
+                    zone["blocked"]["workers"]["waits"] = wait_lines(theirs, look_ms, result, SUMMARY_TOP, saved)
         if numa is not None:
             mine = [b for b in numa["blocks"] if b["zone"] == name]
             if mine:
@@ -828,7 +857,7 @@ def zone_lines(session: Session, name: str) -> dict[str, Any]:
     look_ms = 1000.0 / ext["sampling"]["rate_hz"]
     looks = sum(waits.values())
     blocked = {"blocked": {"samples": looks, "ms": round(looks * look_ms, 3), "pct": _pct(looks, looks + samples),
-                           "waits": wait_lines(waits, look_ms, result)}} if _counts_blocked(ext) else {}  # fmt: skip
+                           "waits": wait_lines(waits, look_ms, result, saved=_saved_names(ext))}} if _counts_blocked(ext) else {}  # fmt: skip
     if blocked and (note := ext["sampling"].get("blocked_note")):
         blocked["blocked"]["blocked_note"] = note
     return {

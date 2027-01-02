@@ -88,7 +88,7 @@ Every setting by name (as ``waggle_config_set``, ``waggle.configure`` and ``wagg
     * - ``sampling_blocked``
       - ``WAGGLE_SAMPLING_BLOCKED``
       - ``true``
-      - Count the time each thread is blocked too, apart from its samples, for the ``sampling`` source on macOS; ``false`` passes blocked threads over.
+      - Count the time each thread is blocked too, apart from its samples, for the ``sampling`` source; ``false`` passes blocked threads over.
 
 Booleans accept ``1``, ``true``, ``on``, ``yes`` and ``0``, ``false``, ``off``, ``no``.
 

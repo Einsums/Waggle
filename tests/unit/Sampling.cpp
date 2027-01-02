@@ -319,13 +319,20 @@ TEST_CASE("Sampling - looks at a blocked thread are counted apart from samples",
     ask_for_sampling();
     auto      &prof   = Profiler::instance();
     auto const thread = static_cast<uint32_t>(kernel_thread_id());
-    prof.push("blocked_zone", "test.cpp", 4, "test");
-    spin_for(std::chrono::microseconds(50));
-    prof.consumer()->add_samples({{.time_ns = monotonic_ns(), .ip = 0xe1, .tid = thread, .blocked = 40},
-                                  {.time_ns = monotonic_ns(), .ip = 0xe2, .tid = thread},
-                                  {.time_ns = monotonic_ns(), .ip = 0xe3, .tid = 0x7ffffff0, .blocked = 7}});
-    spin_for(std::chrono::microseconds(50));
+    prof.push("blocked_registration", "test.cpp", 0, "test"); // registers the thread, which takes the tree's lock
     prof.pop();
+    prof.flush();
+    {
+        // No pass may read the zone's close before the samples are handed over.
+        auto lock = prof.consumer()->lock_shared();
+        prof.push("blocked_zone", "test.cpp", 4, "test");
+        spin_for(std::chrono::microseconds(50));
+        prof.consumer()->add_samples({{.time_ns = monotonic_ns(), .ip = 0xe1, .tid = thread, .blocked = 40},
+                                      {.time_ns = monotonic_ns(), .ip = 0xe2, .tid = thread},
+                                      {.time_ns = monotonic_ns(), .ip = 0xe3, .tid = 0x7ffffff0, .blocked = 7}});
+        spin_for(std::chrono::microseconds(50));
+        prof.pop();
+    }
     prof.flush();
 
     auto const blocked = blocked_in("blocked_zone");

@@ -183,6 +183,8 @@ Where each zone's CPU time goes, by instruction address, on Linux and macOS: eve
 
 On Linux the samples come from ``perf_event_open``: hardware cycles at ``sampling_rate`` (997 Hz) per thread, user space only, which ``kernel.perf_event_paranoid`` 2 allows; on a machine without hardware counters, as many virtual machines are, the software CPU clock instead.
 Each thread's samples go into a 64 KB ring of its own, which the consumer reads as it drains; a sample is stamped with ``CLOCK_MONOTONIC``, the clock zones are on, so it lands in the right zone without the recording thread doing anything.
+The kernel also writes there each time a thread leaves its core to wait and each time it comes back, which gives the time it was *blocked*, and, where ``kernel.perf_event_paranoid`` is 1 or lower, the call chain it left with.
+A thread that is preempted could have gone on, so it is not blocked.
 
 On macOS, which has no such interface, a sampler thread inside the process does what Apple's ``sample`` tool does: at ``sampling_rate`` it takes each thread that is running, suspends it, reads its registers, walks its frame pointers within its stack, and resumes it.
 A thread blocked on a lock, on I/O or asleep is no sample, so, as on Linux, samples follow CPU time.
@@ -242,7 +244,7 @@ Call chains come from frame pointers: build your code with ``-fno-omit-frame-poi
 A library built without them can make the chain skip a frame inside it, so the function named as called may be one the library called in turn; the line that called is still yours.
 ``sampling_callchain=false`` keeps only where each sample was.
 
-On macOS each zone also has the time its threads were *blocked*: waiting for a lock or for I/O, or asleep.
+Each zone also has the time its threads were *blocked*: waiting for a lock or for I/O, or asleep.
 ``waggle cpu`` splits each zone's time into working and blocked, and below the zones lists those that waited, longest first, each with what it waited for and the line that did:
 
 .. code-block:: text
@@ -253,10 +255,18 @@ On macOS each zone also has the time its threads were *blocked*: waiting for a l
          541.6     0.2%    99.8%  waits_lock
                                   100.0%  lock  tests/unit/Sampling.cpp:394  wait_for_lock  in std::__1::mutex::lock
 
-* The kinds are ``lock``, ``condition variable``, ``semaphore``, ``atomic``, ``sleep``, ``i/o``, ``events`` (``poll``, ``select``, ``kevent``), ``message``, ``process``, ``thread exit`` (a join), ``idle worker`` and ``other``, told by the system call the thread is in.
+* The kinds are ``lock``, ``condition variable``, ``semaphore``, ``atomic``, ``sleep``, ``i/o``, ``events`` (``poll``, ``select``, ``kevent``), ``message``, ``process``, ``thread exit`` (a join), ``barrier``, ``idle worker`` and ``other``, told by the system's function the thread is in.
 * Blocked time is in no count or share of the samples, which stay CPU time.
 * A thread that spins while it waits is working, as far as the source can tell, and so is one that is ready to run but has no core.
-* A waking thread counts as running before it runs, so waits of a few milliseconds come out 12 to 14% short on an idle machine, those of 5 to 15 ms about 4%, and those of 20 ms or more within 1%.
+* On Linux the time is exact, from when the thread left its core to when it got one again, so what a woken thread waits for a core counts as blocked.
+  It is counted in whole periods of ``sampling_rate``, and what is left of one wait goes toward the thread's next.
+* The line needs ``kernel.perf_event_paranoid`` at 1 or lower on Linux.
+  At 2, ``waggle cpu`` gives the time and the kind of each wait and says what the lines need.
+  The kind is then told by the system call alone: one serves for condition variables, joins and the locks of some libraries, shown as ``lock or condition variable``, and a wait that ends within about 10 ms can be ``not seen``, its time counted all the same.
+* On Linux the line comes from frame pointers in the C library too, which Ubuntu 24.04 and Fedora build it with.
+  Without them the chain can skip the function that waits and name the line that called it.
+* On Linux a thread that waits more than about 25,000 times a second can fill its ring between two reads; what is lost is counted with the lost samples.
+* On macOS a waking thread counts as running before it runs, so waits of a few milliseconds come out 12 to 14% short on an idle machine, those of 5 to 15 ms about 4%, and those of 20 ms or more within 1%.
   Single waits under a millisecond are mostly missed, though the total over many is right in proportion.
 * Threads in no zone get one line with their total, as a pool's idle threads would otherwise lead every list.
 * ``waggle diff`` compares ``blocked_ms``, the blocked time of one call, for zones that were blocked for 1% of their time or more in any run.

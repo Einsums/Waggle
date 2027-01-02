@@ -458,6 +458,9 @@ auto call_name(int32_t call) -> std::string {
         {SYS_wait4, "wait4"},
         {SYS_waitid, "waitid"},
     };
+    if (call == kLockCall) {
+        return "futex lock";
+    }
     auto const it = names.find(call);
     return it != names.end() ? it->second : fmt::format("syscall {}", call);
 }
@@ -574,8 +577,19 @@ auto doing(uint32_t tid) -> Doing {
     if (end == text || last == nullptr) {
         return {.what = Doing::What::Running};
     }
-    return {
+    Doing found{
         .what = Doing::What::Blocked, .call = call < 0 ? kNoCall : static_cast<int32_t>(call), .ip = std::strtoull(last + 1, nullptr, 16)};
+    if (call == SYS_futex) {
+        // glibc waits for a mutex while it holds 2, "locked with waiters", and with FUTEX_WAIT (0, or
+        // 128 for one of this process); its other waits are FUTEX_WAIT_BITSET.
+        std::strtoull(end, &end, 16); // the address
+        uint64_t const operation = std::strtoull(end, &end, 16);
+        uint64_t const value     = std::strtoull(end, &end, 16);
+        if ((operation & 127) == 0 && value == 2) {
+            found.call = kLockCall;
+        }
+    }
+    return found;
 }
 
 /// The process's threads now.

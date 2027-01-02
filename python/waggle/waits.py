@@ -18,8 +18,9 @@ _KINDS = {
     "lock": ("__psynch_mutexwait", "__psynch_rw_rdlock", "__psynch_rw_wrlock", "__psynch_rw_longrdlock", "__ulock_wait", "__ulock_wait2",
              "pthread_mutex_lock", "pthread_mutex_timedlock", "pthread_mutex_clocklock", "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
              "pthread_rwlock_timedrdlock", "pthread_rwlock_timedwrlock", "pthread_rwlock_clockrdlock", "pthread_rwlock_clockwrlock",
-             "lll_lock_wait", "lll_lock_wait_private", "flock"),
-    "condition variable": ("__psynch_cvwait", "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_clockwait"),
+             "lll_lock_wait", "lll_lock_wait_private", "gthread_mutex_lock", "flock", "futex lock"),
+    "condition variable": ("__psynch_cvwait", "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_clockwait",
+                           "gthread_cond_wait"),
     "lock or condition variable": ("futex",),
     "barrier": ("pthread_barrier_wait",),
     "semaphore": ("semaphore_wait_trap", "semaphore_timedwait_trap", "semaphore_wait_signal_trap", "semaphore_timedwait_signal_trap",
@@ -35,6 +36,8 @@ _KINDS = {
     "thread exit": ("pthread_join", "pthread_timedjoin_np", "pthread_clockjoin_np"),
     "idle worker": ("__workq_kernreturn",),
 }  # fmt: skip
+#: Kinds that leave open what the wait is for.
+UNSURE = ("lock or condition variable", "other")
 _KIND_OF = {name: kind for kind, names in _KINDS.items() for name in names}
 
 
@@ -51,7 +54,7 @@ def kind_of(function: str, callee: str = "", call: str = "") -> str:
     for waiting until a thread ends; the function the program called tells them apart, and from
     waiting for an atomic to change."""
     known = _known(function) or _known(callee) or _known(call) or "other"
-    unsure = known in ("lock or condition variable", "other")
+    unsure = known in UNSURE
     if known == "lock" or unsure:
         if "join" in callee.rsplit("::", 1)[-1] or function.endswith("::join"):
             return "thread exit"
