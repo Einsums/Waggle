@@ -188,8 +188,13 @@ def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0,
     @p saved are the names the session saved."""
     total = sum(waits.values())
     by_neighbor = _names_by_neighbor(result, saved)
-    # A short wait is over before its system call can be read; a longer one at the same address tells it.
-    call_at = {w.at: w.call for w in sorted(waits, key=waits.__getitem__) if w.call}
+    # A short wait is over before its system call can be read; longer ones at the same address tell it,
+    # unless they differ: newer C libraries make many of their calls from one place.
+    calls_at: dict[int | None, set[str]] = {}
+    for wait in waits:
+        if wait.call:
+            calls_at.setdefault(wait.at, set()).add(wait.call)
+    call_at = {at: next(iter(calls)) for at, calls in calls_at.items() if len(calls) == 1}
     lines: Counter[tuple[str, str, int, str, str, tuple[str, str, int] | None]] = Counter()
     for wait, n in waits.items():
         if wait.at is None:

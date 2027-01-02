@@ -270,6 +270,9 @@ def test_a_name_the_symbolizer_took_from_the_function_before_says_nothing_of_a_w
     rows = cpu.wait_lines(waits, 1.0, Result(locations=locations), saved=saved)
     assert [(r["kind"], r["samples"], r["line"], r["waits_in"]) for r in rows[:1]] == [("lock", 8, 88, "futex lock")]
     assert [(r["kind"], r["samples"]) for r in rows[1:]] == [("lock", 2), ("sleep", 1)]
+    # One address that makes two calls says nothing of a third wait there.
+    shared = Counter({cpu.Waiting(lock, None, None, "read"): 5, cpu.Waiting(lock, None, None, "nanosleep"): 4, cpu.Waiting(lock, None, None): 3})
+    assert [r["kind"] for r in cpu.wait_lines(shared, 1.0, Result(locations=locations), saved=saved)] == ["i/o", "sleep", "other"]
     # A session without names of its own has the symbolizer's alone.
     assert cpu.wait_lines(waits, 1.0, Result(locations=locations))[0]["kind"] == "sleep"
 
