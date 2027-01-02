@@ -598,6 +598,25 @@ TEST_CASE("Sampling - a wait that has just ended stays out of the next zone", "[
     CHECK(computes < 0.02 * waits);
 }
 
+// Regression: macOS frees a thread's stack a moment before the thread is gone, and a sample taken in
+// between read the freed stack, which ended the program.
+TEST_CASE("Sampling - threads may end while they are sampled", "[source]") {
+    require_sampling();
+    uint64_t ended = 0;
+    for (auto const stop = std::chrono::steady_clock::now() + std::chrono::seconds(4); std::chrono::steady_clock::now() < stop;) {
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 64; ++i) {
+            // Long enough for the sampler, which lists the threads every 100 ms, to know of them.
+            threads.emplace_back([i] { std::this_thread::sleep_for(std::chrono::microseconds(110'000 + 150 * i)); });
+        }
+        for (auto &thread : threads) {
+            thread.join();
+            ++ended;
+        }
+    }
+    CHECK(ended >= 64);
+}
+
 TEST_CASE("Sampling - a program that waits", "[.waits]") {
     require_sampling();
     wait_in_turn(10);

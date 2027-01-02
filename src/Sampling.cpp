@@ -46,6 +46,7 @@
 #    include <mach/mach.h>
 #    include <mach/mach_error.h>
 #    include <mach/mach_time.h>
+#    include <mach/mach_vm.h>
 #    include <mach/thread_policy.h>
 #    include <mutex>
 #    include <pthread.h>
@@ -1204,6 +1205,42 @@ struct Wait {
     bool     blocked{false};
 };
 
+/// Reads the stack of a suspended thread through the kernel, a piece at a time. A thread that is ending
+/// has its stack freed a moment before it is gone, and can be suspended in between: a plain read would
+/// end the program there. Allocates and locks nothing.
+class StackReader {
+  public:
+    StackReader(uint64_t low, uint64_t high) : _low(low), _high(high) {}
+
+    /// The two words at @p address, or null outside the stack or where it is no longer mapped.
+    auto words(uint64_t address) -> uint64_t const * {
+        constexpr uint64_t kSize = 2 * sizeof(uint64_t);
+        if (address < _low || address >= _high || _high - address < kSize || (address & 7) != 0) {
+            return nullptr;
+        }
+        if (address < _start || address + kSize > _start + _size) {
+            mach_vm_size_t const want = std::min<uint64_t>(sizeof(_piece), _high - address);
+            mach_vm_size_t       got  = 0;
+            _start                    = address;
+            _size                     = 0;
+            if (mach_vm_read_overwrite(mach_task_self(), address, want, reinterpret_cast<mach_vm_address_t>(_piece.data()), &got) !=
+                    KERN_SUCCESS ||
+                got != want) {
+                return nullptr;
+            }
+            _size = got;
+        }
+        return _piece.data() + (address - _start) / sizeof(uint64_t);
+    }
+
+  private:
+    uint64_t                  _low;
+    uint64_t                  _high;
+    uint64_t                  _start{0};
+    uint64_t                  _size{0};
+    std::array<uint64_t, 512> _piece; // NOLINT(cppcoreguidelines-pro-type-member-init): read before use
+};
+
 /// Where the thread @p port is stopped, written to @p sample: the instruction address and, when
 /// @p callchain, the return addresses of the frames whose frame pointers lie within its stack. Runs
 /// while the thread is suspended, so it reads only that stack and the code it is stopped in, and
@@ -1214,6 +1251,7 @@ struct Wait {
 /// return address is still where the call put it: in the link register, or on top of the stack on
 /// x86-64.
 auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
+    StackReader stack(target.stack_low, target.stack_high);
 #    if defined(__arm64__)
     arm_thread_state64_t   state{};
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
@@ -1235,9 +1273,9 @@ auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
     uint64_t       fp = state.__rbp;
     // At a page's first two bytes the instruction before may not be mapped.
     auto const    *before      = reinterpret_cast<unsigned char const *>(pc);
-    bool const     in_call     = (pc & 0xfff) >= 2 && before[-2] == 0x0f && before[-1] == 0x05 && // syscall
-                                 state.__rsp >= target.stack_low && state.__rsp + 8 <= target.stack_high;
-    uint64_t const stub_caller = in_call ? *reinterpret_cast<uint64_t const *>(state.__rsp) : 0;
+    bool const     in_call     = (pc & 0xfff) >= 2 && before[-2] == 0x0f && before[-1] == 0x05; // syscall
+    auto const    *top         = in_call ? stack.words(state.__rsp) : nullptr;
+    uint64_t const stub_caller = top != nullptr ? *top : 0;
 #    else
 #        error "the macOS sampler knows arm64 and x86_64 registers"
 #    endif
@@ -1252,10 +1290,13 @@ auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
         sample.chain[sample.chain_size++] = stub_caller;
     }
     // Each frame holds the caller's frame pointer, then the return address; frames go up the stack.
-    while (sample.chain_size < kMaxChain && fp >= target.stack_low && fp + 16 <= target.stack_high && (fp & 7) == 0) {
-        auto const    *frame = reinterpret_cast<uint64_t const *>(fp);
-        uint64_t const next  = frame[0];
-        uint64_t const ret   = frame[1] & kAddressMask;
+    while (sample.chain_size < kMaxChain) {
+        auto const *frame = stack.words(fp);
+        if (frame == nullptr) {
+            break;
+        }
+        uint64_t const next = frame[0];
+        uint64_t const ret  = frame[1] & kAddressMask;
         if (ret == 0) {
             break;
         }
