@@ -212,6 +212,31 @@ auto seconds(Body &body, std::int64_t calls) -> double {
     return static_cast<double>(TickClock::now() - start) * TickClock::instance().ns_per_tick * 1e-9;
 }
 
+/// Double the calls until a batch is long enough, then repeat it until its time settles,
+/// or until @p min_time seconds have gone. @p batch makes a number of calls and returns the seconds taken.
+template <typename Batch>
+auto warm_up(Batch const &batch, bool single, double min_time) -> Counts {
+    Counts counts{.warmup = 0, .calls = 1, .batches = 0};
+    double previous = -1; // none of this size yet
+    double total    = 0;
+    for (;;) {
+        double const took = batch(counts.calls);
+        total += took;
+        if (!single && took < kBatchSeconds && counts.calls < (std::int64_t{1} << 40)) {
+            counts.calls *= 2;
+            counts.warmup = 0;
+            previous      = -1;
+            continue;
+        }
+        ++counts.warmup;
+        bool const settled = previous >= 0 && std::abs(took - previous) <= kSettled * previous;
+        if (settled || counts.warmup >= kMaxWarmup || total >= min_time) {
+            return counts;
+        }
+        previous = took;
+    }
+}
+
 } // namespace detail
 
 /**
@@ -346,7 +371,7 @@ class Bench {
                     batch(counts.calls);
                 }
             } else {
-                counts = warm_up(batch, static_cast<bool>(work.setup));
+                counts = detail::warm_up(batch, static_cast<bool>(work.setup), _min_time);
             }
         }
 
@@ -406,30 +431,6 @@ class Bench {
     [[nodiscard]] auto enough(std::int64_t batches, double total) const -> bool {
         return batches >= detail::kMaxBatches || (batches >= detail::kMinBatches && total >= _min_time) ||
                (batches >= detail::kMinLongBatches && total >= detail::kLong * _min_time);
-    }
-
-    /// Double the calls until a batch is long enough, then repeat it until its time settles.
-    template <typename Batch>
-    auto warm_up(Batch const &batch, bool single) const -> detail::Counts {
-        detail::Counts counts{.warmup = 0, .calls = 1, .batches = 0};
-        double         previous = -1; // none of this size yet
-        double         total    = 0;
-        for (;;) {
-            double const took = batch(counts.calls);
-            total += took;
-            if (!single && took < detail::kBatchSeconds && counts.calls < (std::int64_t{1} << 40)) {
-                counts.calls *= 2;
-                counts.warmup = 0;
-                previous      = -1;
-                continue;
-            }
-            ++counts.warmup;
-            bool const settled = previous >= 0 && std::abs(took - previous) <= detail::kSettled * previous;
-            if (settled || counts.warmup >= detail::kMaxWarmup || total >= _min_time) {
-                return counts;
-            }
-            previous = took;
-        }
     }
 
     static void print(Result const &r, bool setup) {

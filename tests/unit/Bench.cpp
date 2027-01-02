@@ -71,27 +71,30 @@ TEST_CASE("Long work is called once a batch and only a few times", "[bench]") {
     CHECK(result->ns >= 19e6);
 }
 
+// The times are made up: real ones agree, or fail to, by chance on a busy machine.
 TEST_CASE("Warming up goes on until two batches agree", "[bench]") {
-    char         name[] = "program", option[] = "--min-time=0.3";
-    char        *arguments[] = {name, option, nullptr};
-    int          count       = 2;
-    Bench        bench(count, arguments);
-    std::int64_t calls = 0;
-    // Twice as long as the call before, as that one turned out on this machine, for three calls after
-    // the first, then as long again: no two agree before the fifth, however busy
-    // the machine is. They spin, as a sleep on Windows ends only at the next of its 15 ms ticks.
-    auto       length = std::chrono::steady_clock::duration(std::chrono::milliseconds(1));
-    auto const result = bench.run("settle", [&] {
-        auto const start = std::chrono::steady_clock::now();
-        ++calls;
-        while (std::chrono::steady_clock::now() - start < length) {
-        }
-        if (calls < 5) {
-            length = (calls < 4 ? 2 : 1) * (std::chrono::steady_clock::now() - start);
-        }
-    });
-    REQUIRE(result);
-    CHECK(result->warmup >= 5);
+    std::vector<std::int64_t> calls;
+    auto const                warm_up = [&](std::vector<double> const &seconds, double min_time) {
+        calls.clear();
+        return waggle::bench::detail::warm_up(
+            [&](std::int64_t n) {
+                calls.push_back(n);
+                return seconds.at(calls.size() - 1);
+            },
+            false, min_time);
+    };
+
+    // Each twice as long as the one before, until the fifth is within 5% of the fourth.
+    auto counts = warm_up({0.001, 0.002, 0.004, 0.008, 0.0083}, 1);
+    CHECK(counts.warmup == 5);
+    CHECK(counts.calls == 1);
+    // Batches too short to time double the calls and do not count.
+    counts = warm_up({0.0003, 0.0006, 0.0012, 0.0012}, 1);
+    CHECK(counts.warmup == 2);
+    CHECK(calls == std::vector<std::int64_t>{1, 2, 4, 4});
+    // Times that never agree stop at the time asked for.
+    counts = warm_up({0.1, 0.2, 0.4, 0.8}, 0.5);
+    CHECK(counts.warmup == 3);
 }
 
 TEST_CASE("Work whose result nobody reads is still done", "[bench]") {
