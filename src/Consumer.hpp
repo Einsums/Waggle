@@ -81,6 +81,7 @@ struct WaitCounts {
         uint64_t at{0};
         uint64_t caller{0};
         uint64_t callee{0};
+        int32_t  call{sampling::kNoCall}; ///< the system call, where the address does not name a function
         auto     operator<=>(Place const &) const = default;
     };
     uint64_t                  total{0};
@@ -319,6 +320,7 @@ class WAGGLE_EXPORT Consumer {
         uint64_t    samples{0};
         bool        blocked{false};     ///< whether blocked threads are sampled
         uint64_t    blocked_samples{0}; ///< apart from @ref samples
+        std::string blocked_note;       ///< what is missing from the blocked time, and what would give it
         uint64_t    lost{0};
         std::string why_not; ///< why sampling could not start, or why some thread could not be sampled
     };
@@ -559,6 +561,7 @@ class WAGGLE_EXPORT Consumer {
         uint64_t         ip;
         sampling::Caller caller;
         uint32_t         blocked; ///< as sampling::Sample::blocked
+        int32_t          call;    ///< as sampling::Sample::call
     };
     sampling::Sampler                                       _sampler;
     std::atomic<bool>                                       _sampling_on{false};

@@ -244,12 +244,20 @@ void Consumer::add_samples(std::vector<sampling::Sample> const &samples) {
 void Consumer::queue_sample(sampling::Sample const &sample) {
     // In time order, which crediting relies on: one thread's ring is in order already, so this is
     // an append unless a test's samples are mixed in.
-    auto               &waiting = _waiting_samples[sample.tid];
-    WaitingSample const next{.ticks   = sampling::monotonic_to_ticks(sample.time_ns, _sample_anchor),
-                             .ip      = sample.ip,
-                             .caller  = _code.caller_of(sample),
-                             .blocked = sample.blocked};
-    auto                at = waiting.end();
+    auto         &waiting = _waiting_samples[sample.tid];
+    WaitingSample next{.ticks   = sampling::monotonic_to_ticks(sample.time_ns, _sample_anchor),
+                       .ip      = sample.ip,
+                       .caller  = _code.caller_of(sample),
+                       .blocked = sample.blocked,
+                       .call    = sample.call};
+    if (sample.blocked != 0) {
+        // The function says more than the system call, which serves for locks and much else.
+        if (auto const named = _code.waits_in(sample)) {
+            next.ip   = *named;
+            next.call = sampling::kNoCall;
+        }
+    }
+    auto at = waiting.end();
     while (at != waiting.begin() && std::prev(at)->ticks > next.ticks) {
         --at;
     }
@@ -317,6 +325,7 @@ void Consumer::run_sampler(size_t registrations) {
                        .samples         = _samples_taken,
                        .blocked         = _sampler.blocked(),
                        .blocked_samples = _blocked_taken,
+                       .blocked_note    = _sampler.blocked_note(),
                        .lost            = _sampler.lost(),
                        .why_not         = _sampler.why_not()};
 }
@@ -349,7 +358,7 @@ void Consumer::credit_sample(WaitingSample const &sample, ThreadState *ts, bool 
     // Its region's launcher too, when it is in another thread's share of one.
     auto const also = node != nullptr && launcher ? launcher_counts(*ts, ts->stack.back()) : LauncherCounts{};
     if (sample.blocked != 0) {
-        WaitCounts::Place const place{.at = sample.ip, .caller = sample.caller.caller, .callee = sample.caller.callee};
+        WaitCounts::Place const place{.at = sample.ip, .caller = sample.caller.caller, .callee = sample.caller.callee, .call = sample.call};
         (node != nullptr ? node->blocked : _unzoned_blocked).add(place, sample.blocked);
         if (also.blocked != nullptr) {
             also.blocked->add(place, sample.blocked);
@@ -421,9 +430,11 @@ void write_waits_json(std::string &out, WaitCounts const &blocked) {
     std::ranges::stable_sort(places, [](auto const &a, auto const &b) { return a.second > b.second; });
     bool first = true;
     for (auto const &[place, count] : places) {
-        out += fmt::format(R"({}["0x{:x}", )", first ? "" : ", ", place.at);
+        out += first ? "[" : ", [";
+        out += place.at == 0 ? "null, " : fmt::format(R"("0x{:x}", )", place.at);
         out += place.caller == 0 ? "null, null" : fmt::format(R"("0x{:x}", "0x{:x}")", place.caller, place.callee);
-        out += fmt::format(", {}]", count);
+        out += fmt::format(", {}", count);
+        out += place.call == sampling::kNoCall ? "]" : fmt::format(R"(, "{}"])", sampling::call_name(place.call));
         first = false;
     }
     out += "]";
@@ -446,11 +457,17 @@ auto Consumer::cpu_json(bool always, bool names) const -> std::string {
     auto const state = sampling_state();
     // Blocked threads are counted only where the sampler can find them: a run that did not look for
     // them says nothing of them, rather than that there were none.
-    bool const counts_blocked = state.blocked || state.blocked_samples > 0;
+    std::string blocked;
+    if (state.blocked || state.blocked_samples > 0) {
+        blocked = fmt::format(R"(, "blocked_samples": {})", state.blocked_samples);
+        if (!state.blocked_note.empty()) {
+            blocked += fmt::format(R"(, "blocked_note": "{}")", detail::json_escape(state.blocked_note));
+        }
+    }
     out += fmt::format(R"(, "sampling": {{"event": "{}", "rate_hz": {}, "callchain": {}, "threads": {}, "samples": {}, "lost": {}{}}}, )"
                        R"("modules": {}, "zones": [)",
-                       state.event, state.rate_hz, state.callchain, state.threads, state.samples, state.lost,
-                       counts_blocked ? fmt::format(R"(, "blocked_samples": {})", state.blocked_samples) : "", sampling::module_map_json());
+                       state.event, state.rate_hz, state.callchain, state.threads, state.samples, state.lost, blocked,
+                       sampling::module_map_json());
     std::unordered_set<uint64_t> sampled;
     auto const                   collect = [&](SampleCounts const &samples) {
         for (auto const &[address, count] : samples.by_address) {
@@ -462,7 +479,9 @@ auto Consumer::cpu_json(bool always, bool names) const -> std::string {
     };
     auto const collect_waits = [&](WaitCounts const &blocked) {
         for (auto const &[place, count] : blocked.by_place) {
-            sampled.insert(place.at);
+            if (place.at != 0) {
+                sampled.insert(place.at);
+            }
             if (place.caller != 0) {
                 sampled.insert({place.caller, place.callee});
             }

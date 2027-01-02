@@ -200,14 +200,17 @@ auto status() -> SourceStatus {
                 fmt::format("a sampler thread suspending each running thread at {} Hz{}, on {} thread(s); {} samples, {} lost "
                             "to a full ring",
                             state.rate_hz, state.callchain ? " with call chains" : "", state.threads, state.samples, state.lost);
-            if (state.blocked) {
-                status.detail += fmt::format("; {} more of blocked threads", state.blocked_samples);
-            }
         } else {
             status.detail =
                 fmt::format("Linux perf_event: {} sampled at {} Hz{} on {} thread(s); {} samples, {} lost to full rings",
                             state.event == "cycles" ? "hardware cycles" : "the software CPU clock (no hardware counters)", state.rate_hz,
                             state.callchain ? " with call chains" : "", state.threads, state.samples, state.lost);
+        }
+        if (state.blocked) {
+            status.detail += fmt::format("; {} more of blocked threads", state.blocked_samples);
+        }
+        if (!state.blocked_note.empty()) {
+            status.detail += "; " + state.blocked_note;
         }
         if (state.refused > 0) {
             status.detail += fmt::format("; {} thread(s) could not be sampled: {}", state.refused, state.why_not);

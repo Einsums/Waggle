@@ -186,6 +186,28 @@ def test_blocked_time_stands_beside_the_samples_and_changes_none_of_them(monkeyp
     assert data["no_zone"]["blocked"] == {"samples": 7910, "ms": 7910.0}
 
 
+def test_waits_on_linux_without_call_chains_are_named_by_the_system_call_and_say_what_is_missing(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cpu, "_symbols", lambda ext, addresses, wanted: Result(locations={a: Location(a, "/lib/libc.so.6", a) for a in addresses}))
+    session = json.loads(json.dumps(SESSION))
+    ext = session["extensions"]["cpu"]
+    note = "the lines where threads wait need kernel.perf_event_paranoid at 1 or lower (it is 2): sysctl kernel.perf_event_paranoid=1"
+    ext["sampling"].update(rate_hz=1000, blocked_samples=200, blocked_note=note)
+    waits = [["0x70", None, None, 120, "futex"], ["0x71", None, None, 50, "syscall 999"], [None, None, None, 30]]
+    ext["zones"][1]["blocked"] = {"samples": 200, "waits": waits}
+    path = tmp_path / "waits.json"
+    path.write_text(json.dumps(session))
+    name = ext["zones"][1]["path"][-1]
+    zone = next(z for z in cpu.summary(session_from_dict(session, "s0"))["zones"] if z["name"] == name)
+    assert [(w["kind"], w["samples"], w["line"]) for w in zone["blocked"]["waits"]] == [
+        ("lock or condition variable", 120, None), ("other", 50, None), ("not seen", 30, None)]  # fmt: skip
+    for args in ((), ("--zone", name, "--lines")):
+        assert main(["cpu", str(path), *args]) == 0
+        out = capsys.readouterr().out
+        assert "lock or condition variable  libc.so.6+0x70" in out
+        assert "not seen  (over too soon to tell what for)" in out
+        assert f"T{note[1:]}." in out
+
+
 def test_the_text_ranks_the_zones_that_waited_and_sums_the_idle_threads_in_a_line(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cpu, "_symbols", _waiting_symbols)
     path = tmp_path / "waits.json"

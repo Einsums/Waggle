@@ -302,7 +302,7 @@ TEST_CASE("A region's zone counts its workers' samples apart from its own", "[om
     CHECK(counted == workers);
     INFO("workers asleep: " << asleep << ", counted on the region: " << blocked);
     CHECK(blocked == asleep);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
     // Ten sleeps of 20 ms on each of the other threads, at 997 Hz.
     CHECK(static_cast<double>(asleep) > 0.9 * 200 * (kThreads - 1));
 #endif

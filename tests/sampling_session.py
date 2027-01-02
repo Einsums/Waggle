@@ -6,8 +6,10 @@
 """The sampling source end to end: run the sampling test's [.program] case with WAGGLE_SOURCES=sampling
 and WAGGLE_SAVE set, and check that ``waggle cpu`` reads the saved session's samples back with the
 shares the program gave its zones; then its [.hot_line] case, and check that ``waggle cpu`` names the
-loop that does nine tenths of the work by its source line and disassembles its function; and, on macOS,
-its [.waits] case, whose waits ``waggle cpu`` names by kind and line and ``waggle diff --runs`` compares.
+loop that does nine tenths of the work by its source line and disassembles its function; and its
+[.waits] case, whose waits ``waggle cpu`` names by kind and line and ``waggle diff --runs`` compares.
+Where Linux gives no call chains of blocked threads (kernel.perf_event_paranoid 2), the kinds are
+checked, and that the report says what the lines need.
 
 Usage: sampling_session.py <waggle_Sampling_test>. Prints "sampling: N samples as expected" on success,
 which ctest requires; exits 4, which ctest counts as skipped, where perf_event cannot sample.
@@ -107,6 +109,8 @@ def check_caller_lines(program: str, tmp: Path) -> None:
 
 def check_waits(program: str, tmp: Path) -> None:
     """A thread blocked on a lock, asleep or reading a pipe: how long, for what and from which line."""
+    level = Path("/proc/sys/kernel/perf_event_paranoid")
+    lines_known = not level.exists() or int(level.read_text()) <= 1
     saved = tmp / "waits.json"
     ext = record(program, "[.waits]", saved)
     check(ext is not None, "the waits run saved no samples")
@@ -120,12 +124,21 @@ def check_waits(program: str, tmp: Path) -> None:
         blocked, took = zone["blocked"], zone["time_ms"]["exclusive"]
         check(0.75 * took < blocked["ms"] < 1.1 * took and blocked["pct"] > 75, f"{name} took {took} ms, blocked {blocked}")
         wait = blocked["waits"][0]
+        if not lines_known:
+            # A wait that is over before the consumer's next pass has no kind: 10 ms of the 20 ms sleep at most.
+            kind = "lock or condition variable" if kind == "lock" else kind
+            check(wait["kind"] == kind and wait["pct"] >= 50.0, f"{name} waits for {blocked['waits']}, not {kind}")
+            check(any(kind in row for row in text.splitlines()), f"no row for {name}'s wait in:\n{text}")
+            print(f"sampling: {name} took {took:.0f} ms, {blocked['ms']:.0f} of it blocked, {wait['pct']}% seen as {kind}")
+            continue
         check(wait["kind"] == kind and wait["pct"] >= 95.0, f"{name} waits for {wait}, not {kind}")
         check(wait["file"] is not None and Path(wait["file"]).resolve() == SOURCE and wait["line"] == line, f"{name} waits at {wait}, not line {line}")
         check(any(kind in row and f"Sampling.cpp:{line}" in row for row in text.splitlines()), f"no row for {name}'s wait in:\n{text}")
         # The samples are still CPU time alone, and every share of them too.
         check(zone["samples"] == sum(z["samples"] for z in ext["zones"] if z["path"][-1] == name), f"{name} has {zone['samples']} samples")
         print(f"sampling: {name} took {took:.0f} ms, {blocked['ms']:.0f} of it blocked, {kind}, at line {line}")
+    note = "kernel.perf_event_paranoid=1"
+    check((note in text) != lines_known and (note in ext["sampling"].get("blocked_note", "")) != lines_known, f"the note is wrong in:\n{text}")
     check(summary["sampling"]["samples"] == sum(z["samples"] for z in summary["zones"]) + summary["no_zone"]["samples"], "samples do not add up")
     lines = waggle_cpu(str(saved), "--zone", "waits_lock", "--lines")
     check(lines["blocked"]["waits"][0] == zones["waits_lock"]["blocked"]["waits"][0], "--lines and the summary disagree on the lock")
@@ -200,8 +213,7 @@ def main() -> None:
         check_hot_line(program, Path(tmp))
         check_names_without_the_program(program, Path(tmp))
         check_caller_lines(program, Path(tmp))
-        if sys.platform == "darwin":
-            check_waits(program, Path(tmp))
+        check_waits(program, Path(tmp))
         check_live(program)
     print(f"sampling: {summary['sampling']['samples']} samples as expected")
 

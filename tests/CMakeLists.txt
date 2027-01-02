@@ -144,7 +144,7 @@ add_test(NAME ${WAGGLE_TEST_PREFIX}Sampling COMMAND waggle_Sampling_test "~[sour
 set_tests_properties(${WAGGLE_TEST_PREFIX}Sampling PROPERTIES ENVIRONMENT "WAGGLE_REPORT=false" TIMEOUT 300)
 add_test(NAME ${WAGGLE_TEST_PREFIX}SamplingSource COMMAND waggle_Sampling_test "[source]")
 set_tests_properties(${WAGGLE_TEST_PREFIX}SamplingSource PROPERTIES ENVIRONMENT "WAGGLE_REPORT=false;WAGGLE_SOURCES=sampling" TIMEOUT 300 SKIP_RETURN_CODE 4)
-if(APPLE)
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # The setting holds for the process, so this runs in one of its own.
   add_test(NAME ${WAGGLE_TEST_PREFIX}SamplingBlockedOff COMMAND waggle_Sampling_test "[.blocked_off]")
   set_tests_properties(${WAGGLE_TEST_PREFIX}SamplingBlockedOff PROPERTIES ENVIRONMENT "WAGGLE_REPORT=false;WAGGLE_SOURCES=sampling;WAGGLE_SAMPLING_BLOCKED=false" TIMEOUT 300 SKIP_RETURN_CODE 4)

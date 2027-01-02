@@ -25,6 +25,7 @@
 #    include <fcntl.h>
 #    include <link.h>
 #    include <linux/perf_event.h>
+#    include <sys/ioctl.h>
 #    include <sys/mman.h>
 #    include <sys/stat.h>
 #    include <sys/syscall.h>
@@ -33,6 +34,7 @@
 #    include "CounterBackend.hpp"
 #    include "Detail/JsonEscape.hpp"
 #    include "Process.hpp"
+#    include "Symbols.hpp"
 #endif
 
 #if defined(__APPLE__)
@@ -104,18 +106,25 @@ auto monotonic_to_ticks(uint64_t ns, ClockPair const &anchor) -> uint64_t {
 namespace {
 
 // The records a ring holds, as linux/perf_event.h lays them out, spelled here so the parser builds
-// and is tested everywhere. A ring opened with PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME.
+// and is tested everywhere. A ring opened with PERF_SAMPLE_IDENTIFIER | PERF_SAMPLE_IP |
+// PERF_SAMPLE_TID | PERF_SAMPLE_TIME, and sample_id_all, which ends other records with the last two
+// and the event's id.
 struct RecordHeader {
     uint32_t type;
     uint16_t misc;
     uint16_t size;
 };
 
-constexpr uint32_t kRecordLost   = 2; // PERF_RECORD_LOST
-constexpr uint32_t kRecordSample = 9; // PERF_RECORD_SAMPLE
+constexpr uint32_t kRecordLost   = 2;  // PERF_RECORD_LOST
+constexpr uint32_t kRecordSample = 9;  // PERF_RECORD_SAMPLE
+constexpr uint32_t kRecordSwitch = 14; // PERF_RECORD_SWITCH
+
+constexpr uint16_t kSwitchOut        = 1U << 13; // PERF_RECORD_MISC_SWITCH_OUT: left the core, not came back
+constexpr uint16_t kSwitchOutPreempt = 1U << 14; // PERF_RECORD_MISC_SWITCH_OUT_PREEMPT
 
 struct SampleRecord {
     RecordHeader header;
+    uint64_t     id;
     uint64_t     ip;
     uint32_t     pid;
     uint32_t     tid;
@@ -128,9 +137,16 @@ struct LostRecord {
     uint64_t     lost;
 };
 
+struct SwitchRecord {
+    RecordHeader header;
+    uint32_t     pid;
+    uint32_t     tid;
+    uint64_t     time;
+};
+
 } // namespace
 
-auto parse_record(void const *bytes, std::size_t size, Sample &sample, uint64_t &lost) -> Record {
+auto parse_record(void const *bytes, std::size_t size, Sample &sample, uint64_t &event, uint64_t &lost) -> Record {
     RecordHeader header{};
     if (size < sizeof(header)) {
         return Record::Malformed;
@@ -143,6 +159,7 @@ auto parse_record(void const *bytes, std::size_t size, Sample &sample, uint64_t 
         }
         SampleRecord record{};
         std::memcpy(&record, bytes, sizeof(record));
+        event  = record.id;
         sample = {.time_ns = record.time, .ip = record.ip, .tid = record.tid};
         // With PERF_SAMPLE_CALLCHAIN, the frame count and the frames follow. The kernel marks where
         // each context's frames begin (PERF_CONTEXT_USER, ...) with values in the top 4095.
@@ -171,8 +188,69 @@ auto parse_record(void const *bytes, std::size_t size, Sample &sample, uint64_t 
         lost += record.lost;
         return Record::Lost;
     }
+    case kRecordSwitch: {
+        if (size < sizeof(SwitchRecord)) {
+            return Record::Malformed;
+        }
+        SwitchRecord record{};
+        std::memcpy(&record, bytes, sizeof(record));
+        sample = {.time_ns = record.time, .ip = 0, .tid = record.tid};
+        if ((header.misc & kSwitchOut) == 0) {
+            return Record::Resumed;
+        }
+        return (header.misc & kSwitchOutPreempt) != 0 ? Record::Preempted : Record::Blocked;
+    }
     default:
         return Record::Other;
+    }
+}
+
+void SwitchWaits::place(Sample const &where) {
+    _next   = where;
+    _placed = true;
+}
+
+void SwitchWaits::left(uint32_t tid, uint64_t time_ns) {
+    _wait       = _placed ? _next : Sample{};
+    _wait.tid   = tid;
+    _counted_to = time_ns;
+    _waiting    = true;
+    _looked_at  = false;
+    _placed     = false;
+}
+
+auto SwitchWaits::so_far(uint64_t time_ns, Sample &sample) -> bool {
+    if (!_waiting) {
+        return false;
+    }
+    // Below zero when the thread got its core back just before the time last counted to, which its
+    // record told only afterwards: the next wait makes up for it.
+    _left_over += static_cast<int64_t>(time_ns - _counted_to);
+    int64_t const looks = _left_over > 0 ? _left_over / _period : 0;
+    _left_over -= looks * _period;
+    sample         = _wait;
+    sample.time_ns = _counted_to; // in the wait for certain, and so in the zone that waits
+    sample.blocked = static_cast<uint32_t>(looks);
+    _counted_to    = time_ns;
+    return looks > 0;
+}
+
+auto SwitchWaits::resumed(uint64_t time_ns, Sample &sample) -> bool {
+    bool const any = so_far(time_ns, sample);
+    forget();
+    return any;
+}
+
+void SwitchWaits::forget() {
+    _waiting = false;
+    _placed  = false;
+}
+
+void SwitchWaits::in_call(int32_t call, uint64_t ip) {
+    _looked_at = true;
+    _wait.call = call;
+    if (_wait.ip == 0) {
+        _wait.ip = ip;
     }
 }
 
@@ -309,6 +387,81 @@ auto CodeIndex::has_lines(uint64_t address) -> bool {
     return range != nullptr && range->lines;
 }
 
+auto CodeIndex::waits_in(Sample const &sample) -> std::optional<uint64_t> {
+    auto const named = [&](uint64_t address) {
+        auto [entry, added] = _named.try_emplace(address, false);
+        if (added) {
+            auto const functions = functions_holding({address});
+            // syscall() makes any call there is, so its name says nothing.
+            entry->second = !functions.empty() && functions.front().name != "syscall";
+        }
+        return entry->second;
+    };
+    if (sample.ip != 0 && named(sample.ip)) {
+        return sample.ip;
+    }
+    for (uint32_t i = 1; i < sample.chain_size && !has_lines(sample.chain[i]); ++i) {
+        if (named(sample.chain[i] - 1)) { // inside the call, as in caller_of
+            return sample.chain[i] - 1;
+        }
+    }
+    return std::nullopt;
+}
+
+auto call_name(int32_t call) -> std::string {
+    // Those a thread waits in; which of them there are differs between processors.
+    static std::unordered_map<int32_t, char const *> const names{
+        {SYS_futex, "futex"},
+        {SYS_nanosleep, "nanosleep"},
+        {SYS_clock_nanosleep, "clock_nanosleep"},
+        {SYS_read, "read"},
+        {SYS_readv, "readv"},
+        {SYS_pread64, "pread64"},
+        {SYS_preadv, "preadv"},
+        {SYS_write, "write"},
+        {SYS_writev, "writev"},
+        {SYS_pwrite64, "pwrite64"},
+        {SYS_pwritev, "pwritev"},
+        {SYS_openat, "openat"},
+        {SYS_close, "close"},
+        {SYS_fsync, "fsync"},
+        {SYS_fdatasync, "fdatasync"},
+        {SYS_msync, "msync"},
+        {SYS_ftruncate, "ftruncate"},
+        {SYS_fcntl, "fcntl"},
+        {SYS_flock, "flock"},
+        {SYS_sendfile, "sendfile"},
+        {SYS_recvfrom, "recvfrom"},
+        {SYS_recvmsg, "recvmsg"},
+        {SYS_sendto, "sendto"},
+        {SYS_sendmsg, "sendmsg"},
+        {SYS_connect, "connect"},
+        {SYS_accept, "accept"},
+        {SYS_accept4, "accept4"},
+        {SYS_ppoll, "ppoll"},
+        {SYS_pselect6, "pselect6"},
+        {SYS_epoll_pwait, "epoll_pwait"},
+#    ifdef SYS_poll
+        {SYS_poll, "poll"},
+#    endif
+#    ifdef SYS_select
+        {SYS_select, "select"},
+#    endif
+#    ifdef SYS_epoll_wait
+        {SYS_epoll_wait, "epoll_wait"},
+#    endif
+#    ifdef SYS_open
+        {SYS_open, "open"},
+#    endif
+        {SYS_rt_sigtimedwait, "rt_sigtimedwait"},
+        {SYS_rt_sigsuspend, "rt_sigsuspend"},
+        {SYS_wait4, "wait4"},
+        {SYS_waitid, "waitid"},
+    };
+    auto const it = names.find(call);
+    return it != names.end() ? it->second : fmt::format("syscall {}", call);
+}
+
 auto machine_json() -> std::string {
     std::string   model = "unknown";
     std::ifstream cpuinfo("/proc/cpuinfo");
@@ -351,8 +504,12 @@ auto module_map_json() -> std::string {
 
 namespace {
 
-/// Bytes of samples each thread's ring holds: about 2 s of samples at the default rate.
+/// Bytes of samples each thread's ring holds: about 2 s of samples at the default rate, or some 250
+/// waits with the places they are in, which the consumer reads every 10 ms or sooner.
 constexpr std::size_t kRingBytes = 64 * 1024;
+
+/// What every sample holds. The identifier comes first and says which event the sample is from.
+constexpr uint64_t kSampleType = PERF_SAMPLE_IDENTIFIER | PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME;
 
 auto perf_event_open(perf_event_attr *attr, pid_t pid, int cpu, int group_fd, unsigned long flags) -> int {
     return static_cast<int>(syscall(__NR_perf_event_open, attr, pid, cpu, group_fd, flags));
@@ -368,6 +525,57 @@ void set_sample_max_stack(Attr &attr, uint16_t frames) {
     } else {
         std::memcpy(reinterpret_cast<char *>(&attr) + offsetof(Attr, aux_watermark) + sizeof(attr.aux_watermark), &frames, sizeof(frames));
     }
+}
+
+/// Sets perf_event_attr::context_switch, which Linux 4.3 added, as @ref set_sample_max_stack does: in
+/// older headers it is among the reserved bits after use_clockid.
+template <typename Attr>
+void set_context_switch(Attr &attr) {
+    if constexpr (requires { attr.context_switch; }) {
+        attr.context_switch = 1;
+    } else {
+        constexpr std::size_t kFlags = offsetof(Attr, read_format) + sizeof(attr.read_format);
+        uint64_t              flags  = 0;
+        std::memcpy(&flags, reinterpret_cast<char const *>(&attr) + kFlags, sizeof(flags));
+        flags |= uint64_t{1} << 26; // the lowest bit first, as on every processor Waggle runs on
+        std::memcpy(reinterpret_cast<char *>(&attr) + kFlags, &flags, sizeof(flags));
+    }
+}
+
+/// steady_clock's time now, which is CLOCK_MONOTONIC, the clock records are stamped with.
+auto steady_ns() -> uint64_t {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+/// What /proc says a thread of this process is doing.
+struct Doing {
+    enum class What : std::uint8_t { Ended, Running, Blocked } what{What::Ended};
+    int32_t  call{kNoCall}; ///< the system call it is blocked in; none for a page not yet in memory
+    uint64_t ip{0};         ///< where it goes on in user space
+};
+
+auto doing(uint32_t tid) -> Doing {
+    int const fd = open(fmt::format("/proc/self/task/{}/syscall", tid).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    // "running", or the call's number, its six arguments, the stack pointer and the program counter;
+    // outside a call, -1 and the last two.
+    char       text[256]{}; // NOLINT(modernize-avoid-c-arrays)
+    auto const n = ::read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (n <= 0) {
+        return {};
+    }
+    char       *end  = nullptr;
+    long const  call = std::strtol(text, &end, 10);
+    char const *last = std::strrchr(text, ' ');
+    if (end == text || last == nullptr) {
+        return {.what = Doing::What::Running};
+    }
+    return {
+        .what = Doing::What::Blocked, .call = call < 0 ? kNoCall : static_cast<int32_t>(call), .ip = std::strtoull(last + 1, nullptr, 16)};
 }
 
 /// The process's threads now.
@@ -413,11 +621,18 @@ struct Sampler::Ring {
     int         fd{-1};
     void       *base{MAP_FAILED};
     std::size_t length{0};
+    uint32_t    tid{0};
+    int         places_fd{-1}; ///< the event that samples each context switch, writing to this ring too
+    uint64_t    places_id{0};  ///< its id, which its samples carry
+    SwitchWaits waits;
 
-    Ring()                        = default;
+    explicit Ring(uint64_t period_ns) : waits(period_ns) {}
     Ring(Ring const &)            = delete;
     Ring &operator=(Ring const &) = delete;
     ~Ring() {
+        if (places_fd >= 0) {
+            ::close(places_fd);
+        }
         if (base != MAP_FAILED) {
             munmap(base, length);
         }
@@ -431,12 +646,15 @@ Sampler::Sampler() = default;
 
 Sampler::~Sampler() = default;
 
-auto Sampler::start(uint64_t rate_hz, bool callchain, bool /*blocked*/) -> bool {
+auto Sampler::start(uint64_t rate_hz, bool callchain, bool blocked) -> bool {
     _rings.clear();
     _refused.clear();
     _refused_count = 0;
     _lost          = 0;
     _why_not.clear();
+    _blocked_note.clear();
+    _blocked   = blocked;
+    _places    = true;
     _hardware  = true;
     _rate      = rate_hz;
     _callchain = callchain;
@@ -476,7 +694,8 @@ auto Sampler::open_thread(uint32_t tid) -> bool {
     attr.config                   = _hardware ? uint64_t{PERF_COUNT_HW_CPU_CYCLES} : uint64_t{PERF_COUNT_SW_CPU_CLOCK};
     attr.freq                     = 1;
     attr.sample_freq              = _rate;
-    attr.sample_type              = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | (_callchain ? PERF_SAMPLE_CALLCHAIN : 0);
+    attr.sample_type              = kSampleType | (_callchain ? PERF_SAMPLE_CALLCHAIN : 0);
+    attr.sample_id_all            = 1;
     attr.exclude_kernel           = 1; // user space only, which kernel.perf_event_paranoid 2 allows
     attr.exclude_hv               = 1;
     attr.exclude_callchain_kernel = 1;
@@ -484,7 +703,21 @@ auto Sampler::open_thread(uint32_t tid) -> bool {
     attr.clockid                  = CLOCK_MONOTONIC;
     set_sample_max_stack(attr, static_cast<uint16_t>(_callchain ? kMaxChain : 0)); // user frames, from frame pointers
 
+    perf_event_attr const without_switches = attr;
+    if (_blocked) {
+        set_context_switch(attr);
+    }
+
     int fd = perf_event_open(&attr, static_cast<pid_t>(tid), -1, -1, PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0 && _blocked && errno == EINVAL) {
+        // Only a kernel that does not know the bit refuses it.
+        attr = without_switches;
+        fd   = perf_event_open(&attr, static_cast<pid_t>(tid), -1, -1, PERF_FLAG_FD_CLOEXEC);
+        if (fd >= 0) {
+            _blocked      = false;
+            _blocked_note = "the time threads are blocked needs Linux 4.3 or later";
+        }
+    }
     if (fd < 0 && _hardware && (errno == ENOENT || errno == EOPNOTSUPP || errno == ENODEV)) {
         // No PMU, as on many virtual machines: the software clock samples by time on the CPU too.
         _hardware   = false;
@@ -502,8 +735,9 @@ auto Sampler::open_thread(uint32_t tid) -> bool {
         return false;
     }
 
-    auto ring = std::make_unique<Ring>();
+    auto ring = std::make_unique<Ring>(1'000'000'000 / _rate);
     ring->fd  = fd;
+    ring->tid = tid;
     // One page of metadata, then a power-of-two number of pages of samples.
     auto const page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     ring->length    = page * (1 + std::max<std::size_t>(1, kRingBytes / page));
@@ -514,8 +748,60 @@ auto Sampler::open_thread(uint32_t tid) -> bool {
         _refused.insert(tid);
         return false;
     }
+    if (_blocked) {
+        open_places(tid, *ring);
+        // A thread that is blocked already wrote no record of leaving its core.
+        uint64_t const now = steady_ns();
+        if (Doing const found = doing(tid); found.what == Doing::What::Blocked) {
+            ring->waits.left(tid, now);
+            ring->waits.in_call(found.call, found.ip);
+        }
+    }
     _rings[tid] = std::move(ring);
     return true;
+}
+
+void Sampler::open_places(uint32_t tid, Ring &ring) {
+    if (!_places) {
+        return;
+    }
+    perf_event_attr attr{};
+    attr.size          = sizeof(attr);
+    attr.type          = PERF_TYPE_SOFTWARE;
+    attr.config        = PERF_COUNT_SW_CONTEXT_SWITCHES;
+    attr.sample_period = 1;
+    attr.sample_type   = kSampleType | PERF_SAMPLE_CALLCHAIN;
+    attr.sample_id_all = 1;
+    // A switch happens in the kernel, so an event kept out of it would never fire; the chain is the
+    // program's alone.
+    attr.exclude_callchain_kernel = 1;
+    attr.use_clockid              = 1;
+    attr.clockid                  = CLOCK_MONOTONIC;
+    set_sample_max_stack(attr, static_cast<uint16_t>(kMaxChain));
+    // In the first event's group: before Linux 6.2 a software event alone could not write to the ring
+    // of a hardware one.
+    int const fd = perf_event_open(&attr, static_cast<pid_t>(tid), -1, ring.fd, PERF_FLAG_FD_CLOEXEC);
+    if (fd >= 0 && ioctl(fd, PERF_EVENT_IOC_ID, &ring.places_id) == 0 && ioctl(fd, PERF_EVENT_IOC_SET_OUTPUT, ring.fd) == 0) {
+        ring.places_fd = fd;
+        return;
+    }
+    int const error = errno;
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    if (error == ESRCH) {
+        return; // the thread ended
+    }
+    _places = false;
+    if (error == EACCES || error == EPERM) {
+        std::string level = "unknown";
+        std::ifstream("/proc/sys/kernel/perf_event_paranoid") >> level;
+        _blocked_note = fmt::format("the lines where threads wait need kernel.perf_event_paranoid at 1 or lower (it is {}): "
+                                    "sysctl kernel.perf_event_paranoid=1",
+                                    level);
+    } else {
+        _blocked_note = fmt::format("the lines where threads wait could not be had: {}", std::strerror(error));
+    }
 }
 
 void Sampler::rescan(Sink const &sink) {
@@ -547,9 +833,11 @@ void Sampler::drain(Sink const &sink) {
 }
 
 void Sampler::drain_ring(Ring &ring, Sink const &sink) {
-    auto *meta = static_cast<perf_event_mmap_page *>(ring.base);
-    auto *data = static_cast<unsigned char *>(ring.base) + meta->data_offset;
-    auto  size = meta->data_size;
+    // Before the ring is read: a thread that had its core back by now has written so.
+    uint64_t const now  = steady_ns();
+    auto          *meta = static_cast<perf_event_mmap_page *>(ring.base);
+    auto          *data = static_cast<unsigned char *>(ring.base) + meta->data_offset;
+    auto           size = meta->data_size;
     // The kernel writes up to data_head, then the reader frees up to data_tail: the acquire pairs
     // with the kernel's store of data_head, the release keeps the reads before the tail moves.
     uint64_t const head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
@@ -570,13 +858,61 @@ void Sampler::drain_ring(Ring &ring, Sink const &sink) {
         }
         _record.resize(header.size);
         copy_out(tail, _record.data(), header.size);
-        Sample sample{};
-        if (parse_record(_record.data(), _record.size(), sample, _lost) == Record::Sample) {
-            sink(sample);
+        Sample   sample{};
+        uint64_t event = 0;
+        switch (parse_record(_record.data(), _record.size(), sample, event, _lost)) {
+        case Record::Sample:
+            if (ring.places_fd < 0 || event != ring.places_id) {
+                sink(sample);
+                break;
+            }
+            // Its own address is the kernel's: where the thread is in the program is the chain's first.
+            sample.ip = sample.chain_size > 0 ? sample.chain[0] : 0;
+            if (!_callchain) {
+                sample.chain_size = 0;
+            }
+            ring.waits.place(sample);
+            break;
+        case Record::Blocked:
+            ring.waits.left(sample.tid, sample.time_ns);
+            break;
+        case Record::Resumed:
+            if (Sample wait; ring.waits.resumed(sample.time_ns, wait)) {
+                sink(wait);
+            }
+            break;
+        case Record::Preempted:
+        case Record::Lost:
+            ring.waits.forget();
+            break;
+        case Record::Other:
+        case Record::Malformed:
+            break;
         }
         tail += header.size;
     }
     __atomic_store_n(&meta->data_tail, tail, __ATOMIC_RELEASE);
+
+    // A wait under way is handed over for what it has lasted: its zone may be closed by the time it
+    // is over and the next pass reads that.
+    if (!ring.waits.waiting()) {
+        return;
+    }
+    if (!ring.waits.looked_at()) {
+        Doing const found = doing(ring.tid);
+        if (found.what == Doing::What::Ended) {
+            ring.waits.forget();
+            return;
+        }
+        // What was read is this wait's only if the thread has not had its core since.
+        if (found.what == Doing::What::Running || __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE) != head) {
+            return;
+        }
+        ring.waits.in_call(found.call, found.ip);
+    }
+    if (Sample wait; ring.waits.so_far(now, wait)) {
+        sink(wait);
+    }
 }
 
 auto Sampler::event() const -> std::string {
@@ -767,6 +1103,14 @@ auto machine_json() -> std::string {
     gethostname(host, sizeof(host) - 1);
     return fmt::format(R"({{"host": "{}", "cpu": "{}", "sockets": 1, "cpus": {}}})", detail::json_escape(host),
                        detail::json_escape(model.empty() ? "unknown" : model), sysconf(_SC_NPROCESSORS_CONF));
+}
+
+auto CodeIndex::waits_in(Sample const & /*sample*/) -> std::optional<uint64_t> {
+    return std::nullopt;
+}
+
+auto call_name(int32_t call) -> std::string {
+    return fmt::format("syscall {}", call);
 }
 
 struct Sampler::Ring {};
@@ -1274,6 +1618,14 @@ auto CodeIndex::has_lines(uint64_t /*address*/) -> bool {
 }
 
 void CodeIndex::list_modules() {
+}
+
+auto CodeIndex::waits_in(Sample const & /*sample*/) -> std::optional<uint64_t> {
+    return std::nullopt;
+}
+
+auto call_name(int32_t call) -> std::string {
+    return fmt::format("syscall {}", call);
 }
 
 auto module_map_json() -> std::string {

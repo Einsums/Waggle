@@ -84,6 +84,14 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure -j4
 
+      - name: Test sampling at the kernel's own permission level
+        # At 2, the kernel's default, it gives no call chains of blocked threads: the time and the kind
+        # of each wait must still come out, and the report must say what the lines need.
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          ctest --test-dir build --output-on-failure -V -R 'Sampling|OmptSampled'
+
   windows:
     name: windows-latest (${{ matrix.backend }})
     runs-on: windows-latest

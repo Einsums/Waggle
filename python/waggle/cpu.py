@@ -48,6 +48,9 @@ INLINED_PCT = 1.0
 
 NO_ZONE = "(no zone)"
 
+#: The kind of a wait that was over before the run could look at it, where the kernel gives no call chains.
+NOT_SEEN = "not seen"
+
 #: A diff leaves out the blocked time of a zone that spent less than this share of its time so in every run.
 BLOCKED_PCT = 1.0
 
@@ -126,18 +129,21 @@ def _callers_by_zone(ext: dict[str, Any]) -> dict[str, Counter[tuple[int, int]]]
 @dataclass(frozen=True)
 class Waiting:
     """Where a blocked thread was found, as addresses: where it is stopped, and the line that led
-    there with the function it called, when the thread is stopped in code without lines."""
+    there with the function it called, when the thread is stopped in code without lines. On Linux
+    the place can be unknown, and ``call`` names the system call where no function there has a name."""
 
-    at: int
+    at: int | None
     caller: int | None
     callee: int | None
+    call: str = ""
 
 
 def _waits(blocked: dict[str, Any] | None) -> Counter[Waiting]:
     """A ``blocked`` object's looks by place."""
     counts: Counter[Waiting] = Counter()
-    for at, caller, callee, n in (blocked or {}).get("waits", []):
-        counts[Waiting(int(at, 16), int(caller, 16) if caller else None, int(callee, 16) if callee else None)] += int(n)
+    for at, caller, callee, n, *call in (blocked or {}).get("waits", []):
+        places = (int(a, 16) if a else None for a in (at, caller, callee))
+        counts[Waiting(*places, *call)] += int(n)
     return counts
 
 
@@ -169,6 +175,9 @@ def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0)
     total = sum(waits.values())
     lines: Counter[tuple[str, str, int, str, str, tuple[str, str, int] | None]] = Counter()
     for wait, n in waits.items():
+        if wait.at is None:
+            lines[(NOT_SEEN, "", 0, "", "", None)] += n
+            continue
         stopped = result.locations.get(wait.at, Location(wait.at)).function
         called = result.locations.get(wait.callee, Location(wait.callee)).function if wait.callee is not None else ""
         # Without a line that led there, the place itself: a thread can block in the program's own
@@ -180,7 +189,7 @@ def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0)
         # only line is the pragma's.
         own = next((f for f in location.frames if f.file == location.frames[-1].file), None)
         source = (own.function, own.file, own.line) if own is not None and own is not location.inner else None
-        lines[(kind_of(stopped, called), file, line, function, called or stopped, source)] += n
+        lines[(kind_of(stopped, called, wait.call), file, line, function, called or stopped, source)] += n
     rows = []
     for (kind, file, line, function, within, source), n in sorted(lines.items(), key=lambda item: (-item[1], item[0][:5], item[0][5] or ("", "", 0))):
         row = {"kind": kind, "file": file or None, "line": line or None, "function": function, "waits_in": within,
@@ -820,6 +829,8 @@ def zone_lines(session: Session, name: str) -> dict[str, Any]:
     looks = sum(waits.values())
     blocked = {"blocked": {"samples": looks, "ms": round(looks * look_ms, 3), "pct": _pct(looks, looks + samples),
                            "waits": wait_lines(waits, look_ms, result)}} if _counts_blocked(ext) else {}  # fmt: skip
+    if blocked and (note := ext["sampling"].get("blocked_note")):
+        blocked["blocked"]["blocked_note"] = note
     return {
         "schema": SCHEMA,
         "name": name,
@@ -932,13 +943,21 @@ def _symbols_footer(note: dict[str, Any] | None) -> list[str]:
 
 
 def _wait_text(wait: dict[str, Any]) -> str:
+    if wait["kind"] == NOT_SEEN:
+        return f"{NOT_SEEN}  (over too soon to tell what for)"
     # Of a line in inlined code, as a library's header is, the line in the program it came from.
     place = source if (source := wait.get("called_from")) and source.get("file") else wait
     where = f"{_location(place)}  {place['function']}" if place.get("file") else place["function"]
     return f"{wait['kind']}  {where}" + (f"  in {wait['waits_in']}" if wait["waits_in"] != wait["function"] else "")
 
 
-def _text_blocked(zones: list[dict[str, Any]], no_zone: dict[str, Any] | None, top: int) -> list[str]:
+def _blocked_note(source: dict[str, Any] | None) -> list[str]:
+    """What the run could not tell of its waits, and what would give it, from the ``blocked_note`` of @p source."""
+    note = (source or {}).get("blocked_note")
+    return ["", f"{note[0].upper()}{note[1:]}."] if note else []
+
+
+def _text_blocked(zones: list[dict[str, Any]], no_zone: dict[str, Any] | None, top: int, sampling: dict[str, Any] | None) -> list[str]:
     """The zones that waited, longest first, each with what it waited for and the line that did;
     and the threads in no zone, a pool's idle ones mostly, in one line."""
     lines: list[str] = []
@@ -958,7 +977,7 @@ def _text_blocked(zones: list[dict[str, Any]], no_zone: dict[str, Any] | None, t
             lines += [f"{'':>30}{w['pct']:>5.1f}%  {_wait_text(w)}" for w in workers.get("waits", [])[:3]]
     if no_zone and no_zone["samples"]:
         lines += ["", f"Threads in no zone were blocked for {no_zone['ms']:.1f} ms in all, which is where a pool's idle threads wait."]
-    return lines
+    return lines + (_blocked_note(sampling) if waited else [])
 
 
 def _text_summary(data: dict[str, Any], top: int) -> str:
@@ -1022,7 +1041,7 @@ def _text_summary(data: dict[str, Any], top: int) -> str:
         lines.append(f"{nz['samples_pct']:>9.1f}  {nz['samples']:>8}{column('')}  {'':>10}  {'':>8}  {NO_ZONE}")
     if any(z.get("low_confidence") for z in zones):
         lines += ["", f"* under {LOW_CONFIDENCE_SAMPLES} samples: a longer run gives a surer share"]
-    lines += _text_blocked(data["zones"], blocked, top)
+    lines += _text_blocked(data["zones"], blocked, top, s)
     return "\n".join(lines + _symbols_footer(data.get("symbols")))
 
 
@@ -1051,6 +1070,7 @@ def _text_lines(data: dict[str, Any], top: int, by: str = "outer") -> str:
     if waits := data.get("blocked", {}).get("waits"):
         lines += ["", f"Blocked for {data['blocked']['ms']:.1f} ms, {data['blocked']['pct']:.1f}% of its time:", "", f"{'% of it':>9}  {'ms':>8}  wait"]
         lines += [f"{w['pct']:>9.1f}  {w['ms']:>8.1f}  {_wait_text(w)}" for w in (waits[:top] if top else waits)]
+        lines += _blocked_note(data["blocked"])
     functions = data["hot_functions"] if by == "inner" else data["outer_functions"]
     heading = "function, innermost inlined" if by == "inner" else "function, with the calls inlined into it"
     lines += ["", f"{'samples %':>9}  {'samples':>8}  {heading}"]

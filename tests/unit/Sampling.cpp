@@ -25,7 +25,7 @@
 #include "Sources.hpp"
 #include "Symbols.hpp"
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 #    include <ctime>
 #    include <mutex>
 #    include <unistd.h>
@@ -36,10 +36,11 @@ using namespace waggle;
 namespace {
 
 /// A perf record as the kernel writes it: the header, then @p words.
-auto record(uint32_t type, std::vector<uint64_t> const &words) -> std::vector<unsigned char> {
+auto record(uint32_t type, std::vector<uint64_t> const &words, uint16_t misc = 0) -> std::vector<unsigned char> {
     std::vector<unsigned char> bytes(8 + 8 * words.size());
     auto const                 size = static_cast<uint16_t>(bytes.size());
     std::memcpy(bytes.data(), &type, 4);
+    std::memcpy(bytes.data() + 4, &misc, 2);
     std::memcpy(bytes.data() + 6, &size, 2);
     std::memcpy(bytes.data() + 8, words.data(), 8 * words.size());
     return bytes;
@@ -125,11 +126,13 @@ void spin_for(std::chrono::microseconds length) {
 } // namespace
 
 TEST_CASE("Sampling - a sample record gives its address, thread and time", "[sampling]") {
-    // ip, then pid and tid in one word, then time
-    auto const       bytes = record(9, {0x401234, (uint64_t{4321} << 32) | 1234, 5'000'000'000});
+    // the event's id, ip, then pid and tid in one word, then time
+    auto const       bytes = record(9, {77, 0x401234, (uint64_t{4321} << 32) | 1234, 5'000'000'000});
     sampling::Sample sample{};
-    uint64_t         lost = 0;
-    REQUIRE(sampling::parse_record(bytes.data(), bytes.size(), sample, lost) == sampling::Record::Sample);
+    uint64_t         event = 0;
+    uint64_t         lost  = 0;
+    REQUIRE(sampling::parse_record(bytes.data(), bytes.size(), sample, event, lost) == sampling::Record::Sample);
+    CHECK(event == 77);
     CHECK(sample.ip == 0x401234);
     CHECK(sample.tid == 4321);
     CHECK(sample.time_ns == 5'000'000'000);
@@ -138,35 +141,100 @@ TEST_CASE("Sampling - a sample record gives its address, thread and time", "[sam
 
 TEST_CASE("Sampling - a call chain gives the user frames, innermost first, without the kernel's markers", "[sampling]") {
     constexpr uint64_t kContextUser = ~uint64_t{512} + 1; // PERF_CONTEXT_USER, -512
-    auto const bytes = record(9, {0x401234, (uint64_t{4321} << 32) | 1234, 5'000'000'000, 4, kContextUser, 0x401234, 0x402000, 0x403000});
+    auto const         bytes =
+        record(9, {77, 0x401234, (uint64_t{4321} << 32) | 1234, 5'000'000'000, 4, kContextUser, 0x401234, 0x402000, 0x403000});
     sampling::Sample sample{};
-    uint64_t         lost = 0;
-    REQUIRE(sampling::parse_record(bytes.data(), bytes.size(), sample, lost) == sampling::Record::Sample);
+    uint64_t         event = 0;
+    uint64_t         lost  = 0;
+    REQUIRE(sampling::parse_record(bytes.data(), bytes.size(), sample, event, lost) == sampling::Record::Sample);
     REQUIRE(sample.chain_size == 3);
     CHECK(sample.chain[0] == 0x401234);
     CHECK(sample.chain[1] == 0x402000);
     CHECK(sample.chain[2] == 0x403000);
     // A count past the record's end is cut to what it holds.
-    auto const short_chain = record(9, {0x401234, 0, 1, 100, 0x401234});
-    REQUIRE(sampling::parse_record(short_chain.data(), short_chain.size(), sample, lost) == sampling::Record::Sample);
+    auto const short_chain = record(9, {77, 0x401234, 0, 1, 100, 0x401234});
+    REQUIRE(sampling::parse_record(short_chain.data(), short_chain.size(), sample, event, lost) == sampling::Record::Sample);
     CHECK(sample.chain_size == 1);
 }
 
 TEST_CASE("Sampling - lost records add up, and other or short records are passed over", "[sampling]") {
     sampling::Sample sample{};
+    uint64_t         event  = 0;
     uint64_t         lost   = 0;
     auto const       lost_a = record(2, {7, 12});
     auto const       lost_b = record(2, {7, 30});
-    CHECK(sampling::parse_record(lost_a.data(), lost_a.size(), sample, lost) == sampling::Record::Lost);
-    CHECK(sampling::parse_record(lost_b.data(), lost_b.size(), sample, lost) == sampling::Record::Lost);
+    CHECK(sampling::parse_record(lost_a.data(), lost_a.size(), sample, event, lost) == sampling::Record::Lost);
+    CHECK(sampling::parse_record(lost_b.data(), lost_b.size(), sample, event, lost) == sampling::Record::Lost);
     CHECK(lost == 42);
 
     auto const throttle = record(5, {1, 2, 3});
-    CHECK(sampling::parse_record(throttle.data(), throttle.size(), sample, lost) == sampling::Record::Other);
+    CHECK(sampling::parse_record(throttle.data(), throttle.size(), sample, event, lost) == sampling::Record::Other);
 
     auto const shortened = record(9, {0x401234});
-    CHECK(sampling::parse_record(shortened.data(), shortened.size(), sample, lost) == sampling::Record::Malformed);
-    CHECK(sampling::parse_record(shortened.data(), 4, sample, lost) == sampling::Record::Malformed);
+    CHECK(sampling::parse_record(shortened.data(), shortened.size(), sample, event, lost) == sampling::Record::Malformed);
+    CHECK(sampling::parse_record(shortened.data(), 4, sample, event, lost) == sampling::Record::Malformed);
+}
+
+TEST_CASE("Sampling - a switch record says whether its thread waits, was preempted or is back", "[sampling]") {
+    constexpr uint16_t kOut     = 1U << 13; // PERF_RECORD_MISC_SWITCH_OUT
+    constexpr uint16_t kPreempt = 1U << 14; // PERF_RECORD_MISC_SWITCH_OUT_PREEMPT
+    auto const         parsed   = [](uint16_t misc) {
+        auto const       bytes = record(14, {(uint64_t{4321} << 32) | 1234, 5'000'000'000, 77}, misc);
+        sampling::Sample sample{};
+        uint64_t         event = 0;
+        uint64_t         lost  = 0;
+        auto const       kind  = sampling::parse_record(bytes.data(), bytes.size(), sample, event, lost);
+        CHECK(sample.tid == 4321);
+        CHECK(sample.time_ns == 5'000'000'000);
+        return kind;
+    };
+    CHECK(parsed(kOut) == sampling::Record::Blocked);
+    CHECK(parsed(kOut | kPreempt) == sampling::Record::Preempted);
+    CHECK(parsed(0) == sampling::Record::Resumed);
+}
+
+TEST_CASE("Sampling - waits put together from context switches add up to the time they took", "[sampling]") {
+    constexpr uint64_t    kPeriod = 1'000'000;
+    sampling::SwitchWaits waits(kPeriod);
+    sampling::Sample      sample{};
+    CHECK_FALSE(waits.resumed(500, sample)); // back from a wait nobody saw begin
+
+    // 2.5 periods, read once on the way: each part is stamped inside the wait, with its place.
+    waits.place({.time_ns = 0, .ip = 0xa1, .tid = 7});
+    waits.left(7, 10 * kPeriod);
+    REQUIRE(waits.so_far(11 * kPeriod + kPeriod / 2, sample));
+    CHECK(sample.blocked == 1);
+    CHECK(sample.time_ns == 10 * kPeriod);
+    REQUIRE(waits.resumed(12 * kPeriod + kPeriod / 2, sample));
+    CHECK(sample.blocked == 1);
+    CHECK(sample.ip == 0xa1);
+    CHECK(sample.tid == 7);
+    CHECK_FALSE(waits.waiting());
+
+    // The half left over and a hundred waits of a tenth come to ten and a half. The place was the first wait's.
+    uint64_t looks = 0;
+    for (uint64_t i = 0; i < 100; ++i) {
+        waits.left(7, (20 + i) * kPeriod);
+        looks += waits.resumed((20 + i) * kPeriod + kPeriod / 10, sample) ? sample.blocked : 0;
+        CHECK(sample.ip == 0);
+    }
+    CHECK(looks == 10);
+
+    // A wait counted past its end, as its record came late, is made up for by the next.
+    waits.left(7, 200 * kPeriod);
+    waits.in_call(202, 0xb2);
+    REQUIRE(waits.so_far(203 * kPeriod, sample));
+    CHECK(sample.blocked == 3);
+    CHECK(sample.ip == 0xb2);
+    CHECK(sample.call == 202);
+    CHECK_FALSE(waits.resumed(202 * kPeriod, sample));
+    waits.left(7, 210 * kPeriod);
+    REQUIRE(waits.resumed(213 * kPeriod, sample));
+    CHECK(sample.blocked == 2);
+
+    waits.left(7, 220 * kPeriod);
+    waits.forget();
+    CHECK_FALSE(waits.resumed(230 * kPeriod, sample));
 }
 
 TEST_CASE("Sampling - a sample's time becomes the ticks zones are stamped with", "[sampling]") {
@@ -379,7 +447,7 @@ std::atomic<uint64_t> g_sink{0};
 
 } // namespace
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 namespace {
 
 /// Milliseconds that @p counts stands for, each count being one period of the sampler.
@@ -481,7 +549,10 @@ TEST_CASE("Sampling - time blocked goes to the zone and the line that waits", "[
         CHECK(looks_ms(blocked) + looks_ms(running) > 0.9 * ms);
         CHECK(looks_ms(blocked) < 1.1 * ms);
         CHECK(running.total * 5 < blocked.total);
-        CHECK(share_from(blocked, function) > 0.95);
+        // Linux gives the call chains of blocked threads only where the kernel allows it, and says so.
+        if (Profiler::instance().consumer()->sampling_state().blocked_note.empty()) {
+            CHECK(share_from(blocked, function) > 0.95);
+        }
     };
     expect("waits_lock", waited.lock, "wait_for_lock");
     expect("waits_sleep", waited.sleep, "wait_asleep");
