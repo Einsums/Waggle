@@ -328,12 +328,14 @@ TEST_CASE("Log messages and program output reach a server started later", "[prof
     LineReader reader(client);
     (void)reader.next({R"("type":"meta")"});
     prof.log(3, std::chrono::system_clock::now(), "/some/dir/source.cpp", 42, "a_function", "late-server log line");
-    prof.output("late-server output line");
 
     std::string const log = reader.next({R"("type":"log")", "late-server log line"});
     CHECK(log.find(R"("level":3)") != std::string::npos);
     CHECK(log.find(R"("file":"source.cpp")") != std::string::npos); // the basename
     CHECK(log.find(R"("line":42)") != std::string::npos);
+    // Only now: a tick that read the log queue before both came and the output queue after sends the
+    // output first, and the reader would have skipped it on the way to the log line.
+    prof.output("late-server output line");
     CHECK_FALSE(reader.next({R"("type":"output")", "late-server output line"}).empty());
     close_client(client);
 }
