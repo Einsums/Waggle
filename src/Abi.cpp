@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 
+#include "Conditions.hpp"
 #include "Diagnostics.hpp"
 #include "Duplicates.hpp"
 #include "Profiler.hpp"
@@ -487,6 +488,11 @@ void waggle_print_report(int detailed) {
     }
     profiler().print(detailed != 0, std::cout);
     std::cout.flush();
+}
+
+int waggle_on_battery(void) {
+    auto const battery = waggle::read_conditions().on_battery;
+    return !battery ? -1 : *battery ? 1 : 0;
 }
 
 int waggle_export_json(char const *path) {

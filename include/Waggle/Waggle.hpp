@@ -335,6 +335,13 @@ inline void unregister_handler(std::string const &method) {
     waggle_unregister_handler(method.c_str());
 }
 
+/// Whether the machine runs on its battery, asked of the system now; empty where the platform does
+/// not say, as on most desktops and servers, or in a forked child on macOS. Some 0.15 ms on macOS.
+[[nodiscard]] inline auto on_battery() -> std::optional<bool> {
+    int const battery = waggle_on_battery();
+    return battery < 0 ? std::nullopt : std::optional(battery == 1);
+}
+
 /// Embed @p section's JSON under @p key in every session file.
 inline void register_session_section(std::string const &key, SessionSection section) {
     waggle_register_session_section(

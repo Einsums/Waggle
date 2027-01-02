@@ -63,6 +63,7 @@ int main(void) {
     uint32_t minor = 0;
     waggle_abi_version(&major, &minor);
     CHECK(major == WAGGLE_ABI_MAJOR && minor == WAGGLE_ABI_MINOR);
+    CHECK(waggle_on_battery() >= -1 && waggle_on_battery() <= 1);
 
     waggle_init("cdemo", "1.0", "", "", 0, "");
     waggle_set_enabled(1);

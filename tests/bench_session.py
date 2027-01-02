@@ -20,6 +20,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+# The checks are of what the program does, not of how fast, and hold on battery power too.
+os.environ["WAGGLE_BENCH_ON_BATTERY"] = "1"
+
 NAMES = ['dot "N"=64', 'dot "N"=1024', "zones inside"]
 
 
@@ -35,10 +38,28 @@ def run(program: str, *args: str, code: int = 0, **env: str) -> subprocess.Compl
     return out
 
 
+def battery(program: str, directory: Path) -> None:
+    """A machine on battery is refused, whenever it is unplugged, unless the user says to go on."""
+    quick, refusing = ("--min-time", "0.001"), {"WAGGLE_BENCH_ON_BATTERY": "0"}
+    out = run(program, *quick, "--unplug", "0", code=1, **refusing)
+    check(out.stdout == "" and "on battery" in out.stderr and "--on-battery" in out.stderr, f"refusing: {out.stdout}{out.stderr}")
+    # Asked before and after each: the first is done, and the plug is pulled during the second.
+    saved = directory / "unplugged.json"
+    out = run(program, *quick, "--unplug", "3", code=1, WAGGLE_SAVE=str(saved), **refusing)
+    check(NAMES[0] in out.stdout and NAMES[1] not in out.stdout, f"unplugged during the second: {out.stdout}")
+    check(f'the time of "{NAMES[1]}" is dropped' in out.stderr, f"unplugged during the second: {out.stderr}")
+    kept = [b["name"] for b in json.loads(saved.read_text())["extensions"]["benchmarks"]]
+    check(kept == NAMES[:1], f"the session of an unplugged run holds {kept}")
+    check(len(run(program, *quick, "--unplug", "5", code=1, **refusing).stdout.splitlines()) == 2, "unplugged during the last one was missed")
+    for args, env in ((["--unplug", "0", "--on-battery"], refusing), (["--unplug", "0"], {}), (["--unknown-power"], refusing)):
+        check(len(run(program, *quick, *args, **env).stdout.splitlines()) == 3, f"{args} {env} did not go on")
+    check(run(program, "--list", "--unplug", "0", **refusing).stdout.splitlines() == NAMES, "--list asks for mains power")
+
+
 def compare(program: str, directory: Path) -> None:
     """One benchmark of three does four times the work; every run makes the same calls."""
-    quick = f'"{program}" --min-time 0.02'
-    out = run(sys.executable, "-m", "waggle", "bench", quick, f"{quick} --slow", "--rounds", "3", "--on-battery", "--format", "json", "--save", str(directory / "kept"))
+    quick = f'"{program}" --min-time 0.02 --unplug 0'  # which is the launcher's to judge, from the session
+    out = run(sys.executable, "-m", "waggle", "bench", quick, f"{quick} --slow", "--rounds", "3", "--on-battery", "--format", "json", "--save", str(directory / "kept"), WAGGLE_BENCH_ON_BATTERY="0")
     rows = {row["name"]: row for row in json.loads(out.stdout)}
     check(list(rows) == NAMES, f"waggle bench compared {list(rows)}")
     slow = rows.pop(NAMES[1])
@@ -82,6 +103,7 @@ def main() -> None:
 
         run_twice = subprocess.run([program], env={**os.environ, "WAGGLE_BENCH_PLAN": str(Path(directory) / "gone")}, capture_output=True, check=False)
         check(run_twice.returncode != 0, "a plan that cannot be read is ignored")
+        battery(program, Path(directory))
         compare(program, Path(directory))
     print("bench: the session is as expected")
 

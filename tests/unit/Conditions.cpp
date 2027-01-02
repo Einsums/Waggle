@@ -8,7 +8,7 @@
 
 #include "Conditions.hpp"
 
-#include <Waggle/Config.hpp>
+#include <Waggle/Waggle.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -251,6 +251,7 @@ TEST_CASE("The machine's own state is one of the known ones", "[conditions]") {
 #endif
     CHECK(reading.machine_busy);
     REQUIRE(reading.own_busy_s);
+    CHECK(waggle::on_battery() == reading.on_battery);
 }
 
 TEST_CASE("Work this process does counts as its own", "[conditions]") {

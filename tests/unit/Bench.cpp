@@ -21,6 +21,12 @@ using waggle::bench::Bench;
 
 namespace {
 
+// These count calls, which a machine on battery does as well as any.
+[[maybe_unused]] bool const on_mains = [] {
+    waggle::bench::detail::read_power = []() -> std::optional<bool> { return false; };
+    return true;
+}();
+
 /// A Bench told on its command line how long to time for.
 struct Quick {
     char  name[8]      = "program";

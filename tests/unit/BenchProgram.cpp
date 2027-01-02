@@ -8,6 +8,9 @@
 #include <Waggle/Bench.hpp>
 
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -26,6 +29,12 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--slow") {
             repeat = 4;
+        } else if (std::string_view(argv[i]) == "--unplug" && i + 1 < argc) { // on battery once asked N times
+            static int asks_left              = 0;
+            asks_left                         = std::atoi(argv[++i]);
+            waggle::bench::detail::read_power = []() -> std::optional<bool> { return asks_left-- <= 0; };
+        } else if (std::string_view(argv[i]) == "--unknown-power") {
+            waggle::bench::detail::read_power = []() -> std::optional<bool> { return std::nullopt; };
         } else {
             std::printf("left for the program: %s\n", argv[i]);
         }

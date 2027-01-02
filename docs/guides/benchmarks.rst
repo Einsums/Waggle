@@ -73,6 +73,14 @@ Options
     Print their names and run nothing.
 ``--min-time SECONDS``
     How long to time each, 0.2 by default.
+``--on-battery``
+    Go on when the machine is on battery power, where timings mislead.
+
+Otherwise the program ends with exit code 1 when it finds itself on battery, which it checks before and after each benchmark.
+What it timed before that stays in the session.
+A program that does not pass its command line to ``Bench`` goes on with ``WAGGLE_BENCH_ON_BATTERY=1``.
+A machine that does not say what powers it, as most desktops and servers do not, counts as plugged in.
+Elsewhere ``waggle::on_battery()`` gives the answer.
 
 ``WAGGLE_BENCH_PLAN`` names a file that fixes the work, with a line ``warmup calls batches name`` for each benchmark.
 Without it two runs time different numbers of calls, and the totals of their zones say nothing about speed.

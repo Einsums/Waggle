@@ -89,6 +89,9 @@ def _run_once(side: _Side, args: argparse.Namespace, directory: Path) -> tuple[d
     env.setdefault("WAGGLE_REPORT", "0")  # or each run would write profile.txt here
     if args.functions:
         env.setdefault("WAGGLE_SOURCES", "sampling")
+    # A program of <Waggle/Bench.hpp> would end itself on battery. Whether to go on is decided here,
+    # from the session, so that the rounds completed before the plug was pulled are still compared.
+    env["WAGGLE_BENCH_ON_BATTERY"] = "1"
     if (directory / PLAN).exists():
         env["WAGGLE_BENCH_PLAN"] = str(directory / PLAN)
     start = time.monotonic()

@@ -121,6 +121,10 @@ WAGGLE_C_EXPORT void waggle_device_span(uint32_t track, uint32_t site, uint32_t 
 /** Now on the clock device spans are given in: std::chrono::steady_clock, nanoseconds since its
  * epoch. A device's own clock is converted by sampling both. */
 WAGGLE_C_EXPORT int64_t waggle_steady_ns(void);
+/** 1 when the machine runs on its battery, 0 when it does not, and -1 where the platform does not
+ * say, as on most desktops and servers, or in a forked child on macOS. Asks the system each time,
+ * which takes some 0.15 ms on macOS. */
+WAGGLE_C_EXPORT int waggle_on_battery(void);
 /** The calling thread's id, as reports and viewers show it. */
 WAGGLE_C_EXPORT uint32_t waggle_current_thread_id(void);
 

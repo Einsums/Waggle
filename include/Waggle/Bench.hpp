@@ -14,6 +14,7 @@
 #include <Waggle/Waggle.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -97,6 +98,16 @@ inline constexpr std::int64_t kMinLongBatches = 3; ///< Enough once they take kL
 inline constexpr double       kLong           = 5;
 inline constexpr std::int64_t kMaxBatches     = 10000;
 inline constexpr double       kShortForSetup  = 10e3; ///< Nanoseconds; the clock shows in single calls below this.
+
+/// Asks for the power source. A test puts an answer of its own here.
+inline std::optional<bool> (*read_power)() = &on_battery;
+
+/// Whether WAGGLE_BENCH_ON_BATTERY lets benchmarks run on battery power, as --on-battery does.
+inline auto battery_allowed() -> bool {
+    char const *const value = std::getenv("WAGGLE_BENCH_ON_BATTERY"); // NOLINT(concurrency-mt-unsafe)
+    return value != nullptr &&
+           std::ranges::any_of(std::array{"1", "true", "on", "yes"}, [&](std::string_view yes) { return yes == value; });
+}
 
 /// The results of the process, which the session's section outlives every Bench to read.
 struct Results {
@@ -213,12 +224,15 @@ auto seconds(Body &body, std::int64_t calls) -> double {
  * bench.run("dot N=64", [&] { return dot(x, y); }, {.flops = 128});
  * @endcode
  *
+ * On battery power, where timings mislead, @ref run ends the program with exit code 1, unless
+ * --on-battery or WAGGLE_BENCH_ON_BATTERY=1 says to go on.
+ *
  * It is not for several threads at once, but the code it times may use as many as it likes.
  */
 class Bench {
   public:
     /// Takes the options it knows out of @p argc and @p argv and leaves the rest for the program:
-    /// --filter REGEX, --list, and --min-time SECONDS.
+    /// --filter REGEX, --list, --min-time SECONDS, and --on-battery.
     Bench(int &argc, char **argv) : Bench() {
         int left = argc > 0 ? 1 : 0;
         for (int i = 1; i < argc; ++i) {
@@ -237,6 +251,8 @@ class Bench {
             };
             if (argument == "--list") {
                 _list = true;
+            } else if (argument == "--on-battery") {
+                _on_battery = true;
             } else if (auto const filter = value("--filter")) {
                 try {
                     _filter.emplace(*filter);
@@ -260,7 +276,7 @@ class Bench {
     }
 
     /// Without a command line.
-    Bench() : _results(detail::results()), _plan(detail::read_plan()) {
+    Bench() : _results(detail::results()), _plan(detail::read_plan()), _on_battery(detail::battery_allowed()) {
         (void)TickClock::instance(); // calibrated now, not in the first batch
 #if defined(__APPLE__)
         // Threads cannot be pinned here; this is what keeps one on the fast cores.
@@ -307,6 +323,8 @@ class Bench {
             }
         }
 
+        need_mains("nothing more is timed");
+
         auto const batch = [&](std::int64_t calls) {
             if (work.setup) {
                 work.setup();
@@ -346,6 +364,7 @@ class Bench {
                 ns.push_back(took * 1e9 / static_cast<double>(counts.calls));
             }
         }
+        need_mains(fmt::format("the time of \"{}\" is dropped", name)); // unplugged meanwhile
         std::ranges::sort(ns);
         std::size_t const half = ns.size() / 2;
         Result const      result{.name    = name,
@@ -366,8 +385,21 @@ class Bench {
 
   private:
     [[noreturn]] static void usage(std::string const &problem) {
-        fmt::print(stderr, "{}\noptions: --filter REGEX, --list, --min-time SECONDS\n", problem);
+        fmt::print(stderr, "{}\noptions: --filter REGEX, --list, --min-time SECONDS, --on-battery\n", problem);
         std::exit(2); // NOLINT(concurrency-mt-unsafe): main has only begun
+    }
+
+    /// End the program when the machine is on battery power and nobody said to go on; @p so says what
+    /// comes of it. A platform that cannot tell is taken to be on mains power.
+    void need_mains(std::string const &so) const {
+        if (_on_battery || !detail::read_power().value_or(false)) {
+            return;
+        }
+        fmt::print(stderr,
+                   "The machine is on battery, where timings mislead, so {}. Plug it in, or give --on-battery or set "
+                   "WAGGLE_BENCH_ON_BATTERY=1.\n",
+                   so);
+        std::exit(1); // NOLINT(concurrency-mt-unsafe): the benchmarks run one at a time
     }
 
     /// Whether @p batches batches that took @p total seconds are enough.
@@ -422,6 +454,7 @@ class Bench {
     std::shared_ptr<detail::Results>                   _results;
     std::map<std::string, detail::Counts, std::less<>> _plan;
     std::optional<std::regex>                          _filter;
+    bool                                               _on_battery{false}; ///< Time on battery power too.
     bool                                               _list{false};
     double                                             _min_time{0.2};
     int                                                _matched{0};
