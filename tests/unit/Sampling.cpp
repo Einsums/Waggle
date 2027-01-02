@@ -668,14 +668,18 @@ uint64_t volatile g_cool_count = 1'000'000;
 
 // Run by tests/sampling_session.py: a zone whose work is nine parts one loop and one part another,
 // for `waggle cpu --lines` to find the first loop's line with about 90% of the zone's samples. The
-// clock is read once a round, not in the loops, so its time stays out of their lines.
+// clock is read once a round, not in the loops, so its time stays out of their lines. Rounds vary in
+// length, as above: a fixed one of a few sampling periods has every sample fall in the same loop.
 TEST_CASE("Sampling - a program with one hot line", "[.hot_line]") {
-    auto      &prof = Profiler::instance();
-    auto const end  = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto                                   &prof = Profiler::instance();
+    std::mt19937                            random(2468);
+    std::uniform_int_distribution<uint64_t> vary(60, 140);
+    auto const                              end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < end) {
         prof.push("hot_line", "test.cpp", 30, "test");
-        g_sink += hot_loop(g_hot_count);
-        g_sink += cool_loop(g_cool_count);
+        uint64_t const percent = vary(random);
+        g_sink += hot_loop(g_hot_count / 100 * percent);
+        g_sink += cool_loop(g_cool_count / 100 * percent);
         prof.pop();
     }
 }
@@ -684,14 +688,17 @@ extern "C" auto waggle_test_library_work(uint64_t n) -> uint64_t; // tests/unit/
 
 // Run by tests/sampling_session.py: a zone that calls a library without line information from two
 // lines, with three times the work from the first, for `waggle cpu --lines` to credit the library's
-// samples to the two lines about 3 to 1.
+// samples to the two lines about 3 to 1. Rounds vary in length here too.
 TEST_CASE("Sampling - a program calling a library from two lines", "[.caller_lines]") {
-    auto      &prof = Profiler::instance();
-    auto const end  = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto                                   &prof = Profiler::instance();
+    std::mt19937                            random(2468);
+    std::uniform_int_distribution<uint64_t> vary(60, 140);
+    auto const                              end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < end) {
         prof.push("caller_lines", "test.cpp", 40, "test");
-        g_sink += waggle_test_library_work(3'000'000); // WAGGLE_TEST_CALLER_A
-        g_sink += waggle_test_library_work(1'000'000); // WAGGLE_TEST_CALLER_B
+        uint64_t const percent = vary(random);
+        g_sink += waggle_test_library_work(30'000 * percent); // WAGGLE_TEST_CALLER_A
+        g_sink += waggle_test_library_work(10'000 * percent); // WAGGLE_TEST_CALLER_B
         prof.pop();
     }
 }
