@@ -119,6 +119,7 @@ The primary thread's wait at that barrier is recorded: it is how long the slowes
 
 With the sampling source too, a worker's samples stay in its share, and are also counted on the region's zone, apart from its own: ``waggle cpu`` lists the lines its workers spent their time on below the zone's own hot lines, so the zone that started the work sees where it went.
 They are in no zone's share of the samples twice.
+The time its workers were blocked is given in the same way.
 
 The OpenMP runtime must support OMPT: LLVM's libomp does, and serves GCC-compiled code too; Intel's does; GCC's own libgomp does not.
 The runtime asks for a tool once, when it starts, so ask for the source before the program's first OpenMP call, in the environment or by configuring Waggle first.
@@ -186,7 +187,7 @@ Each thread's samples go into a 64 KB ring of its own, which the consumer reads 
 On macOS, which has no such interface, a sampler thread inside the process does what Apple's ``sample`` tool does: at ``sampling_rate`` it takes each thread that is running, suspends it, reads its registers, walks its frame pointers within its stack, and resumes it.
 A thread blocked on a lock, on I/O or asleep is no sample, so, as on Linux, samples follow CPU time.
 It is counted apart, by its zone and where it waits: it is stopped and read when it is first found blocked and every 100 ms after, and otherwise only looked at, which does not stop it.
-The source's status gives the count; ``sampling_blocked=false`` passes blocked threads over.
+``sampling_blocked=false`` passes blocked threads over.
 The sampler runs at real-time priority: at any other, the scheduler can preempt it while it holds a thread suspended, which then stalls for milliseconds.
 Each sample stops its thread for a few microseconds: on an Apple M4, 3 to 9 µs on average and under 15 µs for 99 in 100, which slowed busy threads by a few percent when they filled every core and by under 1% otherwise.
 Its samples go into one ring the consumer reads as it drains.
@@ -240,6 +241,26 @@ So each sample also records its call chain, and a sample in such code is credite
 Call chains come from frame pointers: build your code with ``-fno-omit-frame-pointer`` (the default on Fedora and Ubuntu), and the line that called a library is found however the library was built.
 A library built without them can make the chain skip a frame inside it, so the function named as called may be one the library called in turn; the line that called is still yours.
 ``sampling_callchain=false`` keeps only where each sample was.
+
+On macOS each zone also has the time its threads were *blocked*: waiting for a lock or for I/O, or asleep.
+``waggle cpu`` splits each zone's time into working and blocked, and below the zones lists those that waited, longest first, each with what it waited for and the line that did:
+
+.. code-block:: text
+
+    Blocked: waiting for a lock, for I/O, or asleep, apart from the samples above
+
+            ms  working  blocked  zone
+         541.6     0.2%    99.8%  waits_lock
+                                  100.0%  lock  tests/unit/Sampling.cpp:394  wait_for_lock  in std::__1::mutex::lock
+
+* The kinds are ``lock``, ``condition variable``, ``semaphore``, ``atomic``, ``sleep``, ``i/o``, ``events`` (``poll``, ``select``, ``kevent``), ``message``, ``process``, ``thread exit`` (a join), ``idle worker`` and ``other``, told by the system call the thread is in.
+* Blocked time is in no count or share of the samples, which stay CPU time.
+* A thread that spins while it waits is working, as far as the source can tell, and so is one that is ready to run but has no core.
+* A waking thread counts as running before it runs, so waits of a few milliseconds come out 12 to 14% short on an idle machine, those of 5 to 15 ms about 4%, and those of 20 ms or more within 1%.
+  Single waits under a millisecond are mostly missed, though the total over many is right in proportion.
+* Threads in no zone get one line with their total, as a pool's idle threads would otherwise lead every list.
+* ``waggle diff`` compares ``blocked_ms``, the blocked time of one call, for zones that were blocked for 1% of their time or more in any run.
+
 With the openmp source too, a region's zone also counts the samples of the other threads' shares of it (see openmp above).
 The source reports ``unavailable`` on Windows, where the kernel or a container's seccomp profile refuses ``perf_event_open``, and on macOS where the sampler thread is refused real-time priority, saying what to change.
 

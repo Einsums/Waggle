@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -151,7 +152,12 @@ def test_a_program_that_is_not_there():
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows sends no SIGINT to one process")
 def test_ctrl_c_compares_the_complete_rounds(bench):
-    code, out, err = bench("100", "120 interrupt3")
+    # A shell starts a job in the background with the signal ignored, and Python leaves it so.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        code, out, err = bench("100", "120 interrupt3")
+    finally:
+        signal.signal(signal.SIGINT, before)
     assert code == 130
     assert "Interrupted." in err and "Comparing the 2 complete rounds." in err
     assert "gemm" in out

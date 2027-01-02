@@ -321,42 +321,44 @@ void Consumer::run_sampler(size_t registrations) {
                        .why_not         = _sampler.why_not()};
 }
 
-auto Consumer::launcher_samples(ThreadState const &ts, ThreadState::StackFrame const &frame, bool blocked) -> SampleCounts * {
+auto Consumer::launcher_counts(ThreadState const &ts, ThreadState::StackFrame const &frame) -> LauncherCounts {
     auto [known, added] = _region_site_of.try_emplace(frame.site_id, 0);
     if (added) {
         known->second = ompt::region_site_of(frame.site_id);
     }
     if (known->second == 0) {
-        return nullptr;
+        return {};
     }
     auto const launcher = _launched.find(known->second);
     if (launcher == _launched.end()) {
         // Threads' events are merged one thread at a time: the launcher's may come later in the pass.
         // Its own share is never here, as its stream opens the region before the share.
         Unlaunched &early = _unlaunched[known->second];
-        return blocked ? &early.blocked : &early.samples;
+        return {.samples = &early.samples, .blocked = &early.blocked};
     }
     // The thread that started the region shares in it too: its share's samples are its own already.
     if (launcher->second.first == &ts) {
-        return nullptr;
+        return {};
     }
     AggNode &region = *launcher->second.second;
-    return blocked ? &region.worker_blocked : &region.worker_samples;
+    return {.samples = &region.worker_samples, .blocked = &region.worker_blocked};
 }
 
 void Consumer::credit_sample(WaitingSample const &sample, ThreadState *ts, bool launcher) {
-    bool const     blocked = sample.blocked != 0;
-    uint64_t const count   = blocked ? sample.blocked : 1;
-    AggNode       *node    = ts == nullptr || ts->stack.empty() ? nullptr : ts->stack.back().node;
-    if (node == nullptr) {
-        (blocked ? _unzoned_blocked : _unzoned).add(sample.ip, sample.caller, count);
+    AggNode *node = ts == nullptr || ts->stack.empty() ? nullptr : ts->stack.back().node;
+    // Its region's launcher too, when it is in another thread's share of one.
+    auto const also = node != nullptr && launcher ? launcher_counts(*ts, ts->stack.back()) : LauncherCounts{};
+    if (sample.blocked != 0) {
+        WaitCounts::Place const place{.at = sample.ip, .caller = sample.caller.caller, .callee = sample.caller.callee};
+        (node != nullptr ? node->blocked : _unzoned_blocked).add(place, sample.blocked);
+        if (also.blocked != nullptr) {
+            also.blocked->add(place, sample.blocked);
+        }
         return;
     }
-    (blocked ? node->blocked : node->samples).add(sample.ip, sample.caller, count);
-    if (launcher) {
-        if (SampleCounts *counts = launcher_samples(*ts, ts->stack.back(), blocked)) {
-            counts->add(sample.ip, sample.caller, count);
-        }
+    (node != nullptr ? node->samples : _unzoned).add(sample.ip, sample.caller);
+    if (also.samples != nullptr) {
+        also.samples->add(sample.ip, sample.caller);
     }
 }
 
@@ -412,6 +414,21 @@ void write_samples_json(std::string &out, SampleCounts const &samples) {
     }
 }
 
+/// The members of a "blocked" object: the looks, and where each of them found its thread waiting.
+void write_waits_json(std::string &out, WaitCounts const &blocked) {
+    out += fmt::format(R"("samples": {}, "waits": [)", blocked.total);
+    std::vector<std::pair<WaitCounts::Place, uint64_t>> places(blocked.by_place.begin(), blocked.by_place.end());
+    std::ranges::stable_sort(places, [](auto const &a, auto const &b) { return a.second > b.second; });
+    bool first = true;
+    for (auto const &[place, count] : places) {
+        out += fmt::format(R"({}["0x{:x}", )", first ? "" : ", ", place.at);
+        out += place.caller == 0 ? "null, null" : fmt::format(R"("0x{:x}", "0x{:x}")", place.caller, place.callee);
+        out += fmt::format(", {}]", count);
+        first = false;
+    }
+    out += "]";
+}
+
 } // namespace
 
 auto Consumer::cpu_json(bool always, bool names) const -> std::string {
@@ -427,9 +444,13 @@ auto Consumer::cpu_json(bool always, bool names) const -> std::string {
         return out + "}";
     }
     auto const state = sampling_state();
-    out += fmt::format(R"(, "sampling": {{"event": "{}", "rate_hz": {}, "callchain": {}, "threads": {}, "samples": {}, "lost": {}}}, )"
+    // Blocked threads are counted only where the sampler can find them: a run that did not look for
+    // them says nothing of them, rather than that there were none.
+    bool const counts_blocked = state.blocked || state.blocked_samples > 0;
+    out += fmt::format(R"(, "sampling": {{"event": "{}", "rate_hz": {}, "callchain": {}, "threads": {}, "samples": {}, "lost": {}{}}}, )"
                        R"("modules": {}, "zones": [)",
-                       state.event, state.rate_hz, state.callchain, state.threads, state.samples, state.lost, sampling::module_map_json());
+                       state.event, state.rate_hz, state.callchain, state.threads, state.samples, state.lost,
+                       counts_blocked ? fmt::format(R"(, "blocked_samples": {})", state.blocked_samples) : "", sampling::module_map_json());
     std::unordered_set<uint64_t> sampled;
     auto const                   collect = [&](SampleCounts const &samples) {
         for (auto const &[address, count] : samples.by_address) {
@@ -437,6 +458,14 @@ auto Consumer::cpu_json(bool always, bool names) const -> std::string {
         }
         for (auto const &[pair, count] : samples.by_caller) {
             sampled.insert({pair.first, pair.second});
+        }
+    };
+    auto const collect_waits = [&](WaitCounts const &blocked) {
+        for (auto const &[place, count] : blocked.by_place) {
+            sampled.insert(place.at);
+            if (place.caller != 0) {
+                sampled.insert({place.caller, place.callee});
+            }
         }
     };
     bool first = true;
@@ -450,7 +479,7 @@ auto Consumer::cpu_json(bool always, bool names) const -> std::string {
         while (!pending.empty()) {
             auto const [node, path] = pending.back();
             pending.pop_back();
-            if (node->samples.total > 0 || node->worker_samples.total > 0) {
+            if (node->samples.total > 0 || node->worker_samples.total > 0 || node->blocked.total > 0 || node->worker_blocked.total > 0) {
                 out += fmt::format(R"({}{{"thread": {}, "path": [{}], )", first ? "" : ", ", thread_id, path);
                 write_samples_json(out, node->samples);
                 collect(node->samples);
@@ -458,6 +487,18 @@ auto Consumer::cpu_json(bool always, bool names) const -> std::string {
                 if (node->worker_samples.total > 0) {
                     out += R"(, "workers": {)";
                     write_samples_json(out, node->worker_samples);
+                    out += "}";
+                }
+                if (node->blocked.total > 0 || node->worker_blocked.total > 0) {
+                    out += R"(, "blocked": {)";
+                    write_waits_json(out, node->blocked);
+                    collect_waits(node->blocked);
+                    collect_waits(node->worker_blocked);
+                    if (node->worker_blocked.total > 0) {
+                        out += R"(, "workers": {)";
+                        write_waits_json(out, node->worker_blocked);
+                        out += "}";
+                    }
                     out += "}";
                 }
                 out += "}";
@@ -470,9 +511,15 @@ auto Consumer::cpu_json(bool always, bool names) const -> std::string {
     }
     out += R"(], "no_zone": {)";
     write_samples_json(out, _unzoned);
+    if (_unzoned_blocked.total > 0) {
+        out += R"(, "blocked": {)";
+        write_waits_json(out, _unzoned_blocked);
+        out += "}";
+    }
     out += "}";
     if (names) {
         collect(_unzoned);
+        collect_waits(_unzoned_blocked);
         out += R"(, "functions": [)";
         first = true;
         for (auto const &function : functions_holding({sampled.begin(), sampled.end()})) {

@@ -6,6 +6,8 @@
 Reads the ``cpu`` extension a session saves when it was recorded with ``WAGGLE_SOURCES=sampling``,
 and gives a summary per zone for a person or an agent to read: zones ranked by their share of the
 samples, beside the time and calls the profile measured, each with its hot lines and functions.
+Where the run counted blocked threads too, each zone also has the time it spent blocked, what it
+waited for and the line that waited, apart from its samples, which are CPU time.
 ``--lines`` gives every line of one zone, ``--asm`` its hottest function's machine code with the
 samples on each instruction. The summary's schema is ``waggle.cpu.summary/1``; later sources add
 fields to it, never change the ones here.
@@ -30,6 +32,7 @@ from .findings import zone_findings
 from .analysis import RunSets, RunsRow, aggregate_flat, numeric_annotation
 from .session import Session
 from .symbolize import KERNEL_START, Location, Result, SavedNames, module_of, own_lines, symbolize
+from .waits import kind_of
 
 SCHEMA = "waggle.cpu.summary/1"
 
@@ -44,6 +47,9 @@ INLINED_TOP = 3
 INLINED_PCT = 1.0
 
 NO_ZONE = "(no zone)"
+
+#: A diff leaves out the blocked time of a zone that spent less than this share of its time so in every run.
+BLOCKED_PCT = 1.0
 
 
 def add_parser(sub) -> None:
@@ -115,6 +121,74 @@ def _callers_by_zone(ext: dict[str, Any]) -> dict[str, Counter[tuple[int, int]]]
         for caller, callee, n in zone.get("callers", []):
             counts[(int(caller, 16), int(callee, 16))] += int(n)
     return zones
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """Where a blocked thread was found, as addresses: where it is stopped, and the line that led
+    there with the function it called, when the thread is stopped in code without lines."""
+
+    at: int
+    caller: int | None
+    callee: int | None
+
+
+def _waits(blocked: dict[str, Any] | None) -> Counter[Waiting]:
+    """A ``blocked`` object's looks by place."""
+    counts: Counter[Waiting] = Counter()
+    for at, caller, callee, n in (blocked or {}).get("waits", []):
+        counts[Waiting(int(at, 16), int(caller, 16) if caller else None, int(callee, 16) if callee else None)] += int(n)
+    return counts
+
+
+def _blocked_by_zone(ext: dict[str, Any], workers: bool = False) -> dict[str, Counter[Waiting]]:
+    """The looks that found each zone's thread blocked, summed over its threads and call paths; or
+    with @p workers, each OpenMP region zone's other threads'. Only zones with any."""
+    zones: dict[str, Counter[Waiting]] = {}
+    for zone in ext.get("zones", []):
+        blocked = zone.get("blocked") or {}
+        if counts := _waits(blocked.get("workers") if workers else blocked):
+            zones.setdefault(zone["path"][-1], Counter()).update(counts)
+    return zones
+
+
+def _wait_addresses(waits: Counter[Waiting]) -> set[int]:
+    return {a for w in waits for a in (w.at, w.caller, w.callee) if a is not None}
+
+
+def _counts_blocked(ext: dict[str, Any] | None) -> bool:
+    """Whether the run looked for blocked threads, so that none found means none."""
+    return ext is not None and "blocked_samples" in ext["sampling"]
+
+
+def wait_lines(waits: Counter[Waiting], ms: float, result: Result, top: int = 0) -> list[dict[str, Any]]:
+    """Blocked time by what was waited for and the line that waited, each look worth @p ms, as a
+    share of @p waits' time, most first. ``function`` holds the line, and ``waits_in`` is the function
+    it called, or the one the thread is stopped in. Of a line inlined from another file, as a library
+    header's is, ``called_from`` is the innermost line in the file of the function that holds the code."""
+    total = sum(waits.values())
+    lines: Counter[tuple[str, str, int, str, str, tuple[str, str, int] | None]] = Counter()
+    for wait, n in waits.items():
+        stopped = result.locations.get(wait.at, Location(wait.at)).function
+        called = result.locations.get(wait.callee, Location(wait.callee)).function if wait.callee is not None else ""
+        # Without a line that led there, the place itself: a thread can block in the program's own
+        # code, on a page not yet in memory.
+        where = wait.caller if wait.caller is not None else wait.at
+        location = result.locations.get(where, Location(where))
+        file, line, function = _line_key(location)
+        # Not the outermost line itself: a compiler wraps an OpenMP region's body in a function whose
+        # only line is the pragma's.
+        own = next((f for f in location.frames if f.file == location.frames[-1].file), None)
+        source = (own.function, own.file, own.line) if own is not None and own is not location.inner else None
+        lines[(kind_of(stopped, called), file, line, function, called or stopped, source)] += n
+    rows = []
+    for (kind, file, line, function, within, source), n in sorted(lines.items(), key=lambda item: (-item[1], item[0][:5], item[0][5] or ("", "", 0))):
+        row = {"kind": kind, "file": file or None, "line": line or None, "function": function, "waits_in": within,
+               "samples": n, "ms": round(n * ms, 3), "pct": _pct(n, total)}  # fmt: skip
+        if source is not None:
+            row["called_from"] = {"function": source[0], "file": source[1] or None, "line": source[2] or None}
+        rows.append(row)
+    return rows[:top] if top else rows
 
 
 def _caller_addresses(callers: Counter[tuple[int, int]]) -> set[int]:
@@ -401,12 +475,19 @@ def summary(session: Session, *, symbols: bool = True, machine_file: str | None 
     total = sum(sum(c.values()) for c in zones.values()) + sum(no_zone.values())
     addresses = {a for c in zones.values() for a in c} | {a for c in callers.values() for a in _caller_addresses(c)}
     addresses |= {a for c in workers.values() for a in c}
+    blocked = _blocked_by_zone(ext) if ext else {}
+    workers_blocked = _blocked_by_zone(ext, workers=True) if ext else {}
+    look_ms = 1000.0 / ext["sampling"]["rate_hz"] if _counts_blocked(ext) else 0.0
+    addresses |= {a for side in (blocked, workers_blocked) for waits in side.values() for a in _wait_addresses(waits)}
     result = _symbols(ext, addresses, symbols and ext is not None) if ext else Result()
 
     sampled = [name for name, counts in sorted(zones.items(), key=lambda item: (-sum(item[1].values()), item[0])) if counts]
     # A region zone whose launching thread spent its time in its own share has only its workers'.
     sampled += sorted((n for n in workers if n not in sampled), key=lambda n: -sum(workers[n].values()))
     others = sorted((n for n in counted if n not in zones or not zones[n]), key=lambda n: -inclusive[n][0])
+    # Zones whose threads were only ever found blocked.
+    others += sorted((n for n in blocked.keys() | workers_blocked.keys() if n not in sampled and n not in others),
+                     key=lambda n: (-sum(blocked.get(n, Counter()).values()), n))  # fmt: skip
     # Zones that allocated a checked block, after the rest.
     allocating = list(dict.fromkeys(b["zone"] for b in (numa or {}).get("blocks", [])))
     others += [n for n in allocating if n not in sampled and n not in others]
@@ -437,6 +518,18 @@ def summary(session: Session, *, symbols: bool = True, machine_file: str | None 
             zone["worker_samples"] = sum(theirs.values())
             if symbols:
                 zone["worker_hot_lines"] = hot_lines(theirs, result, SUMMARY_TOP)
+        if _counts_blocked(ext):
+            # Counted apart: the samples, and every share of them, stay CPU time.
+            waits = blocked.get(name, Counter())
+            looks = sum(waits.values())
+            zone["blocked"] = {"samples": looks, "ms": round(looks * look_ms, 3), "pct": _pct(looks, looks + samples)}
+            if symbols and looks:
+                zone["blocked"]["waits"] = wait_lines(waits, look_ms, result, SUMMARY_TOP)
+            if theirs := workers_blocked.get(name):
+                looks = sum(theirs.values())
+                zone["blocked"]["workers"] = {"samples": looks, "ms": round(looks * look_ms, 3)}
+                if symbols:
+                    zone["blocked"]["workers"]["waits"] = wait_lines(theirs, look_ms, result, SUMMARY_TOP)
         if numa is not None:
             mine = [b for b in numa["blocks"] if b["zone"] == name]
             if mine:
@@ -450,6 +543,9 @@ def summary(session: Session, *, symbols: bool = True, machine_file: str | None 
     data: dict[str, Any] = {"schema": SCHEMA, "machine": machine_block, "sampling": ext["sampling"] if ext else None, "zones": rows}
     if ext is not None:
         data["no_zone"] = {"samples": sum(no_zone.values()), "samples_pct": _pct(sum(no_zone.values()), total)}
+        if _counts_blocked(ext):
+            looks = int((ext.get("no_zone", {}).get("blocked") or {}).get("samples", 0))
+            data["no_zone"]["blocked"] = {"samples": looks, "ms": round(looks * look_ms, 3)}
     if symbols and ext is not None:
         data["symbols"] = _symbols_note(result)
     if numa is not None:
@@ -485,7 +581,14 @@ def _figures(zone: dict[str, Any], node: Any) -> dict[str, float]:
     """The figures @p zone of a summary has, after its mean time per call from its profile @p node,
     as a change reads "time 0.53 to 0.20 ms"."""
     figures = {"time_ms": round(node.exclusive_ms / node.call_count, 6)} if node is not None and node.call_count else {}
+    if figures and "blocked" in zone:
+        figures["blocked_ms"] = round(zone["blocked"]["ms"] / node.call_count, 6)
     return figures | {name: value for name, get in _FIGURES if (value := get(zone)) is not None}
+
+
+def _blocks(zones: Sequence[dict[str, Any]]) -> bool:
+    """Whether a zone of several summaries was blocked enough in any of them to compare."""
+    return any(z.get("blocked", {}).get("pct", 0.0) >= BLOCKED_PCT for z in zones)
 
 
 def _flat(session: Session) -> dict[str, Any]:
@@ -505,7 +608,7 @@ def cpu_diff(a: Session, b: Session, machine_file: str | None = None) -> list[di
         figures_b = _figures(zb, flat_b.get(name))
         noise = _noise_pct(flat_a.get(name), flat_b.get(name))
         for metric, va in _figures(za, flat_a.get(name)).items():
-            if (vb := figures_b.get(metric)) is None:
+            if (vb := figures_b.get(metric)) is None or (metric == "blocked_ms" and not _blocks([za, zb])):
                 continue
             change = round(100.0 * (vb - va) / va, 1) if va else None
             row = {"name": name, "metric": metric, "a": va, "b": vb, "change_pct": change}
@@ -513,6 +616,10 @@ def cpu_diff(a: Session, b: Session, machine_file: str | None = None) -> list[di
                 # A share of samples is binomial: its noise is the samples', not the calls'.
                 spread = sum((v / 100) * (1 - v / 100) / max(n, 1) for v, n in ((va, za["samples"]), (vb, zb["samples"])))
                 row["noise_pct"] = round(300.0 * spread**0.5 / (va / 100), 1) if va else None
+            elif metric == "blocked_ms" and noise is not None and va:
+                # Counted in looks, a count of n of which varies by about its square root.
+                la, lb = za["blocked"]["samples"], zb["blocked"]["samples"]
+                row["noise_pct"] = max(noise, round(300.0 * (la + lb) ** 0.5 / la, 1))
             else:
                 row["noise_pct"] = noise
             row["significant"] = change is not None and row["noise_pct"] is not None and abs(change) > row["noise_pct"]
@@ -555,9 +662,9 @@ def cpu_diff_runs(a: Sequence[Session], b: Sequence[Session], machine_file: str 
     """Each zone's CPU figures over two sets of runs, for the zones with CPU data on both sides, in
     the order the summaries rank them."""
 
-    def read(session: Session) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool]:
+    def read(session: Session) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]:
         data = summary(session, symbols=False, machine_file=machine_file)
-        return {z["name"]: z for z in data["zones"]}, _flat(session), _inclusive_totals(session), data["sampling"] is not None
+        return {z["name"]: z for z in data["zones"]}, _flat(session), _inclusive_totals(session), data["sampling"]
 
     sides = [[read(s) for s in side] for side in (a, b)]
     names_a, names_b = (dict.fromkeys(name for zones, *_ in side for name in zones) for side in sides)
@@ -566,15 +673,18 @@ def cpu_diff_runs(a: Sequence[Session], b: Sequence[Session], machine_file: str 
         figures: list[list[dict[str, float]]] = []
         own_ms, whole_ms = 0.0, 0.0
         for side in sides:
-            # A sampled run without a sample in the zone did measure its share: none.
-            figures.append([({"samples_pct": 0.0} if sampled else {}) | _figures(zones.get(name, {}), flat.get(name)) for zones, flat, _, sampled in side])
+            # A sampled run without a sample in the zone did measure its share: none. So did one that
+            # looked for blocked threads and found none there.
+            figures.append([({"samples_pct": 0.0} if sampling else {}) | ({"blocked_ms": 0.0} if "blocked_samples" in (sampling or {}) else {})
+                            | _figures(zones.get(name, {}), flat.get(name)) for zones, flat, _, sampling in side])  # fmt: skip
             own_ms = max(own_ms, median(flat[name].exclusive_ms if name in flat else 0.0 for _, flat, *_ in side))
             whole_ms = max(whole_ms, median(inclusive[name][0] if name in inclusive else 0.0 for _, _, inclusive, _ in side))
-        for metric in ("time_ms", *(m for m, _ in _FIGURES)):
+        blocks = _blocks([zones.get(name, {}) for side in sides for zones, *_ in side])
+        for metric in ("time_ms", *(("blocked_ms",) if blocks else ()), *(m for m, _ in _FIGURES)):
             va, vb = ([run[metric] for run in side if metric in run] for side in figures)
             if va and vb:
                 # The counters behind every rate include the zone's children, so its whole time counts.
-                zone_ms = own_ms if metric in ("time_ms", "samples_pct") else whole_ms
+                zone_ms = own_ms if metric in ("time_ms", "blocked_ms", "samples_pct") else whole_ms
                 rows.append(CpuRunsRow(name, va, vb, metric, zone_ms, len(a), len(b)))
     return rows
 
@@ -664,6 +774,8 @@ def _zone_counts(session: Session, name: str) -> tuple[dict[str, Any], Counter[i
     ext = _extension(session)
     zones = _by_zone(ext)
     if not zones.get(name):
+        if name in _blocked_by_zone(ext):
+            raise SystemExit(f"no samples in zone {name!r}, whose thread was only ever found blocked: --lines shows where it waited")
         known = sorted(n for n, c in zones.items() if c and n != NO_ZONE)
         raise SystemExit(f"no samples in zone {name!r}; zones with samples: {', '.join(known) or 'none'}")
     return ext, zones[name]
@@ -696,11 +808,18 @@ def zone_addresses(session: Session, name: str, *, symbols: bool = True) -> dict
 
 
 def zone_lines(session: Session, name: str) -> dict[str, Any]:
-    """Every source line and function with samples in zone @p name."""
-    ext, counts = _zone_counts(session, name)
+    """Every source line and function with samples in zone @p name, and every line it waited at."""
+    waits = (_waits(_extension(session).get("no_zone", {}).get("blocked")) if name == NO_ZONE
+             else _blocked_by_zone(_extension(session)).get(name, Counter()))  # fmt: skip
+    # A zone that only ever waited has no samples, and its waits to show all the same.
+    ext, counts = _zone_counts(session, name) if not waits else (_extension(session), _by_zone(_extension(session)).get(name, Counter()))
     callers = _callers_by_zone(ext).get(name, Counter())
-    result = _symbols(ext, set(counts) | _caller_addresses(callers), True)
+    result = _symbols(ext, set(counts) | _caller_addresses(callers) | _wait_addresses(waits), True)
     samples = sum(counts.values())
+    look_ms = 1000.0 / ext["sampling"]["rate_hz"]
+    looks = sum(waits.values())
+    blocked = {"blocked": {"samples": looks, "ms": round(looks * look_ms, 3), "pct": _pct(looks, looks + samples),
+                           "waits": wait_lines(waits, look_ms, result)}} if _counts_blocked(ext) else {}  # fmt: skip
     return {
         "schema": SCHEMA,
         "name": name,
@@ -710,6 +829,7 @@ def zone_lines(session: Session, name: str) -> dict[str, Any]:
         "caller_lines": caller_lines(callers, samples, result),
         "hot_functions": hot_functions(counts, result),
         "outer_functions": outer_functions(counts, result),
+        **blocked,
         "symbols": _symbols_note(result),
     }
 
@@ -811,9 +931,44 @@ def _symbols_footer(note: dict[str, Any] | None) -> list[str]:
     return [""] + lines if lines else []
 
 
+def _wait_text(wait: dict[str, Any]) -> str:
+    # Of a line in inlined code, as a library's header is, the line in the program it came from.
+    place = source if (source := wait.get("called_from")) and source.get("file") else wait
+    where = f"{_location(place)}  {place['function']}" if place.get("file") else place["function"]
+    return f"{wait['kind']}  {where}" + (f"  in {wait['waits_in']}" if wait["waits_in"] != wait["function"] else "")
+
+
+def _text_blocked(zones: list[dict[str, Any]], no_zone: dict[str, Any] | None, top: int) -> list[str]:
+    """The zones that waited, longest first, each with what it waited for and the line that did;
+    and the threads in no zone, a pool's idle ones mostly, in one line."""
+    lines: list[str] = []
+    waited = sorted((z for z in zones if z.get("blocked", {}).get("samples") or "workers" in z.get("blocked", {})),
+                    key=lambda z: -(z["blocked"]["ms"] + z["blocked"].get("workers", {}).get("ms", 0.0)))  # fmt: skip
+    if waited:
+        lines += ["", "Blocked: waiting for a lock, for I/O, or asleep, apart from the samples above", "",
+                  f"{'ms':>10}  {'working':>7}  {'blocked':>7}  zone"]  # fmt: skip
+    for z in waited[:top] if top else waited:
+        blocked = z["blocked"]
+        # A zone with no time of its own, as an OpenMP region's is, has nothing to split.
+        split = f"{100 - blocked['pct']:>6.1f}%  {blocked['pct']:>6.1f}%" if blocked["samples"] or z["samples"] else f"{'':>16}"
+        lines.append(f"{blocked['ms']:>10.1f}  {split}  {z['name']}")
+        lines += [f"{'':>30}{w['pct']:>5.1f}%  {_wait_text(w)}" for w in blocked.get("waits", [])[:3]]
+        if workers := blocked.get("workers"):
+            lines.append(f"{'':>30}{workers['ms']:.1f} ms in its workers' shares:")
+            lines += [f"{'':>30}{w['pct']:>5.1f}%  {_wait_text(w)}" for w in workers.get("waits", [])[:3]]
+    if no_zone and no_zone["samples"]:
+        lines += ["", f"Threads in no zone were blocked for {no_zone['ms']:.1f} ms in all, which is where a pool's idle threads wait."]
+    return lines
+
+
 def _text_summary(data: dict[str, Any], top: int) -> str:
     s = data["sampling"]
     zones = data["zones"][:top] if top else data["zones"]
+    # A run that looked for blocked threads has a column for them; the notes under a zone line up with its name.
+    blocked = (data.get("no_zone") or {}).get("blocked")
+    column = lambda text: f"  {text:>9}" if blocked is not None else ""  # noqa: E731
+    busy = lambda z: f"{z['blocked']['pct']:.1f}" if "blocked" in z else ""  # noqa: E731
+    pad = " " * (44 + len(column("")))
     lines = []
     if (m := data.get("machine")) is not None:
         if m.get("peak"):
@@ -826,12 +981,12 @@ def _text_summary(data: dict[str, Any], top: int) -> str:
     if s:
         how = "running threads suspended and sampled" if s["event"] == "suspend" else f"{s['event']} sampled"
         lines += [f"{how} at {s['rate_hz']} Hz on {s['threads']} thread(s): {s['samples']} samples, {s['lost']} lost", ""]
-    lines.append(f"{'samples %':>9}  {'samples':>8}  {'excl ms':>10}  {'calls':>8}  zone")
+    lines.append(f"{'samples %':>9}  {'samples':>8}{column('blocked %')}  {'excl ms':>10}  {'calls':>8}  zone")
     for z in zones:
         excl = z.get("time_ms", {}).get("exclusive")
         share = f"{z['samples_pct']:>9.1f}  {z['samples']:>8}" if "samples" in z else f"{'':>9}  {'':>8}"
         lines.append(
-            f"{share}  {'' if excl is None else f'{excl:.1f}':>10}  "
+            f"{share}{column(busy(z))}  {'' if excl is None else f'{excl:.1f}':>10}  "
             f"{z.get('calls', ''):>8}  {z['name']}{'  *' if z.get('low_confidence') else ''}"
         )
         if (compute := z.get("compute")) is not None:
@@ -841,7 +996,7 @@ def _text_summary(data: dict[str, Any], top: int) -> str:
                 text += f"    {memory['gbs']} GB/s (estimated from last-level cache misses)"
             if "intensity" in z:
                 text += f"    {z['intensity']} FLOP/byte"
-            lines.append(f"{'':>44}{text}")
+            lines.append(f"{pad}{text}")
             notes = []
             if "peak_pct" in compute:
                 notes.append(f"{compute['peak_pct']}% of a core's peak")
@@ -852,21 +1007,22 @@ def _text_summary(data: dict[str, Any], top: int) -> str:
             if "gap_to_ideal" in z:
                 notes.append(f"{z['gap_to_ideal']}x its ideal time ({z['bound']} bound)")
             if notes:
-                lines.append(f"{'':>44}{', '.join(notes)}")
+                lines.append(f"{pad}{', '.join(notes)}")
         for hot in z.get("hot_lines", [])[:3]:
-            lines.append(f"{'':>44}{hot['samples_pct']:>5.1f}%  {_location(hot)}  {hot['function']}")
+            lines.append(f"{pad}{hot['samples_pct']:>5.1f}%  {_location(hot)}  {hot['function']}")
         if z.get("worker_samples"):
-            lines.append(f"{'':>44}{z['worker_samples']} samples in its workers' shares:")
+            lines.append(f"{pad}{z['worker_samples']} samples in its workers' shares:")
             for hot in z.get("worker_hot_lines", [])[:3]:
-                lines.append(f"{'':>44}{hot['samples_pct']:>5.1f}%  {_location(hot)}  {hot['function']}")
+                lines.append(f"{pad}{hot['samples_pct']:>5.1f}%  {_location(hot)}  {hot['function']}")
         for finding in z.get("findings", []):
-            lines.append(f"{'':>44}! {finding}")
+            lines.append(f"{pad}! {finding}")
         for call in z.get("caller_lines", [])[:2]:
-            lines.append(f"{'':>44}{call['samples_pct']:>5.1f}%  {_location(call)}  calls {call['callee']}")
+            lines.append(f"{pad}{call['samples_pct']:>5.1f}%  {_location(call)}  calls {call['callee']}")
     if nz := data.get("no_zone"):
-        lines.append(f"{nz['samples_pct']:>9.1f}  {nz['samples']:>8}  {'':>10}  {'':>8}  {NO_ZONE}")
+        lines.append(f"{nz['samples_pct']:>9.1f}  {nz['samples']:>8}{column('')}  {'':>10}  {'':>8}  {NO_ZONE}")
     if any(z.get("low_confidence") for z in zones):
         lines += ["", f"* under {LOW_CONFIDENCE_SAMPLES} samples: a longer run gives a surer share"]
+    lines += _text_blocked(data["zones"], blocked, top)
     return "\n".join(lines + _symbols_footer(data.get("symbols")))
 
 
@@ -892,6 +1048,9 @@ def _text_lines(data: dict[str, Any], top: int, by: str = "outer") -> str:
                   f"{'samples %':>9}  {'samples':>8}  line"]  # fmt: skip
         for r in calls[:top] if top else calls:
             lines.append(f"{r['samples_pct']:>9.1f}  {r['samples']:>8}  {_location(r)}  {r['function']}  calls {r['callee']}")
+    if waits := data.get("blocked", {}).get("waits"):
+        lines += ["", f"Blocked for {data['blocked']['ms']:.1f} ms, {data['blocked']['pct']:.1f}% of its time:", "", f"{'% of it':>9}  {'ms':>8}  wait"]
+        lines += [f"{w['pct']:>9.1f}  {w['ms']:>8.1f}  {_wait_text(w)}" for w in (waits[:top] if top else waits)]
     functions = data["hot_functions"] if by == "inner" else data["outer_functions"]
     heading = "function, innermost inlined" if by == "inner" else "function, with the calls inlined into it"
     lines += ["", f"{'samples %':>9}  {'samples':>8}  {heading}"]

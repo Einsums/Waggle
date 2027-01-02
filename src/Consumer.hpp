@@ -72,6 +72,35 @@ struct SampleCounts {
     }
 };
 
+/// Looks that found a zone's thread blocked (or a thread in none), counted by where it waited.
+struct WaitCounts {
+    /// Where a thread waits: the address it is stopped at, which says what for, and the line of the
+    /// program that led there, as sampling::Caller gives it. Kept together, as a zone can wait for
+    /// several things from several lines.
+    struct Place {
+        uint64_t at{0};
+        uint64_t caller{0};
+        uint64_t callee{0};
+        auto     operator<=>(Place const &) const = default;
+    };
+    uint64_t                  total{0};
+    std::map<Place, uint64_t> by_place;
+
+    void add(Place const &place, uint64_t count) {
+        total += count;
+        by_place[place] += count;
+    }
+    void clear() {
+        total = 0;
+        by_place.clear();
+    }
+    void merge(WaitCounts const &other) {
+        for (auto const &[place, count] : other.by_place) {
+            add(place, count);
+        }
+    }
+};
+
 // ---------------------- Aggregation node ----------------------
 struct AggNode {
     std::string name;
@@ -133,9 +162,9 @@ struct AggNode {
     /// The sampling source's looks that found this zone's thread blocked (waiting for a lock or for
     /// I/O, asleep), each standing for one sampling period, by where it waited. Apart from
     /// @ref samples, which are CPU time.
-    SampleCounts blocked;
+    WaitCounts blocked;
     /// The same of an OpenMP region's other threads, as @ref worker_samples is of their samples.
-    SampleCounts worker_blocked;
+    WaitCounts worker_blocked;
 
     // Per-call log2 histogram: 21 buckets from 1us to ~2s (bucket i = [2^i us, 2^(i+1) us))
     static constexpr int kHistogramBuckets = 21;
@@ -304,7 +333,7 @@ class WAGGLE_EXPORT Consumer {
     /// Caller must hold the shared lock.
     [[nodiscard]] auto unzoned_samples() const -> SampleCounts const & { return _unzoned; }
     /// As @ref unzoned_samples, of threads found blocked: an idle pool's, mostly.
-    [[nodiscard]] auto unzoned_blocked() const -> SampleCounts const & { return _unzoned_blocked; }
+    [[nodiscard]] auto unzoned_blocked() const -> WaitCounts const & { return _unzoned_blocked; }
 
     /// The session file's "cpu" extension: the machine, then what the sampling and numa sources
     /// found, each when it ran. Empty when neither ran, unless @p always (the roofline source
@@ -550,7 +579,7 @@ class WAGGLE_EXPORT Consumer {
     std::unordered_map<uint64_t, uint32_t>                  _thread_of_kernel;          ///< kernel id -> thread id
     std::deque<WaitingSample>                              *_draining_samples{nullptr}; ///< the thread being drained's
     SampleCounts                                            _unzoned;
-    SampleCounts                                            _unzoned_blocked;
+    WaitCounts                                              _unzoned_blocked;
     /// For crediting a worker's samples to its region's zone: each work site's region site (0 for
     /// none) and whether each site is a region's, asked of the openmp source once per site; and the
     /// node and thread each region site last opened on, kept past its close, as the threads' events
@@ -561,13 +590,18 @@ class WAGGLE_EXPORT Consumer {
     /// Workers' samples merged before their region was seen to open, by region site, for its node.
     struct Unlaunched {
         SampleCounts samples;
-        SampleCounts blocked;
+        WaitCounts   blocked;
     };
     std::unordered_map<uint32_t, Unlaunched> _unlaunched;
-    /// Where a sample in the share zone @p frame on @p ts, of a @p blocked thread or a running one,
-    /// counts too: the worker samples of its region's zone, opened on another thread, or of
-    /// @ref _unlaunched until that is seen; null when @p frame is no share of another thread's region.
-    auto launcher_samples(ThreadState const &ts, ThreadState::StackFrame const &frame, bool blocked) -> SampleCounts *;
+    /// Where a sample in the share zone @p frame on @p ts counts too, by whether it found its thread
+    /// running or blocked.
+    struct LauncherCounts {
+        SampleCounts *samples{nullptr};
+        WaitCounts   *blocked{nullptr};
+    };
+    /// The worker counts of the region's zone, opened on another thread, or of @ref _unlaunched until
+    /// that is seen; nulls when @p frame is no share of another thread's region.
+    auto launcher_counts(ThreadState const &ts, ThreadState::StackFrame const &frame) -> LauncherCounts;
 
     /// The numa source, under _tree_mutex except the switches and the pass mutex. A block keeps
     /// its placement each time it changes, and the CPU time the process's threads spent on each

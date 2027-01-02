@@ -220,9 +220,9 @@ def test_runs_need_a_file_for_each_side(tmp_path):
 # ---- The CPU section -------------------------------------------------------------------------
 
 
-def counted(minute, ms, *, gflop=1.0, calls=1, own_ms=None, name="gemm", samples=None):
+def counted(minute, ms, *, gflop=1.0, calls=1, own_ms=None, name="gemm", samples=None, blocked=None):
     """A run with one zone of @p ms that did @p gflop billion FLOPs, and with samples if given: how
-    many fell in the zone, of 1000."""
+    many fell in the zone, of 1000; and with blocked, how many looks found its thread blocked."""
     session = run(minute, **{name: ms})
     [node] = session["threads"]["0"]["children"]
     node.update(call_count=calls, exclusive_ms=ms if own_ms is None else own_ms)
@@ -236,6 +236,10 @@ def counted(minute, ms, *, gflop=1.0, calls=1, own_ms=None, name="gemm", samples
             "zones": zones,
             "no_zone": {"samples": 1000 - samples, "addresses": {"0x99": 1000 - samples}},
         }
+        if blocked is not None:
+            session["extensions"]["cpu"]["sampling"].update(rate_hz=1000, blocked_samples=blocked)
+            if zones and blocked:
+                zones[0]["blocked"] = {"samples": blocked, "waits": [["0x70", "0x60", "0x71", blocked]]}
     return session
 
 
@@ -291,6 +295,29 @@ def test_a_sampled_run_without_a_sample_in_a_zone_has_a_share_of_none(figures):
     row = figures(a, b)["gemm", "samples_pct"]
     assert (row["a"], row["a_max"], row["a_runs"], row["b"]) == (0.0, 0.4, 3, 8.5)
     assert row["significant"] and row["change_pct"] is None
+
+
+def test_blocked_time_is_compared_by_the_call(figures):
+    sets = in_turn([{"blocked": 200}, {"blocked": 210}, {"blocked": 205}], [{"blocked": 50}, {"blocked": 0}, {"blocked": 60}], ms=400.0, calls=10, samples=300)
+    row = figures(*sets)["gemm", "blocked_ms"]
+    # A run that looked and found none was blocked for none.
+    assert (row["a"], row["b"], row["b_min"], row["b_runs"]) == (20.5, 5.0, 0.0, 3)
+    assert row["significant"]
+    # Nothing to compare where neither side waited, or where one did not look.
+    assert ("gemm", "blocked_ms") not in figures(*in_turn([{"blocked": 2}] * 3, [{"blocked": 1}] * 3, ms=400.0, samples=300))
+    assert ("gemm", "blocked_ms") not in figures(*in_turn([{"blocked": 200}] * 3, [{}] * 3, ms=400.0, samples=300))
+
+
+def test_a_pair_marks_blocked_time_beyond_the_looks_own_noise():
+    from waggle import cpu
+    from waggle.session import session_from_dict
+
+    def change(before, after):
+        a, b = (session_from_dict(counted(i, 400.0, calls=10, samples=300, blocked=n), "") for i, n in enumerate((before, after)))
+        return next(r for r in cpu.cpu_diff(a, b) if r["metric"] == "blocked_ms")
+
+    assert change(200, 100)["significant"]
+    assert not change(200, 230)["significant"]  # three times the square root of 430 is 62 looks
 
 
 def test_a_rate_counts_the_zones_children_so_its_whole_time_is_held_to_the_floor(figures):
@@ -391,6 +418,15 @@ def test_a_benchmark_only_one_side_has_is_named(diff):
     _, out, _ = diff(a, b)
     assert "Not in every run, so not compared: axpy, new" in out
     assert "1 benchmark(s) compared" in out
+
+
+def test_zones_that_changed_alike_come_in_the_order_of_their_names():
+    from waggle.analysis import compare_snapshots
+    from waggle.session import session_from_dict
+
+    names = [f"zone_{c}" for c in "hgfedcba"]
+    a = session_from_dict(run(0, **dict.fromkeys(names, 5.0)), "a")
+    assert [r.name for r in compare_snapshots(a.snapshot, a.snapshot)] == sorted(names)
 
 
 def test_two_sessions_of_different_work_are_warned_about(tmp_path, capsys):

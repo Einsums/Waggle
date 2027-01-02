@@ -341,7 +341,7 @@ class CompareRow:
 
 
 def compare_snapshots(a: ProfileSnapshot | None, b: ProfileSnapshot | None) -> list[CompareRow]:
-    """Flat per-name comparison of two snapshots, largest absolute change first."""
+    """Flat per-name comparison of two snapshots, largest absolute change first, then by name."""
     flat_a = {n.name: n for n in aggregate_flat(a.all_roots() if a else [])}
     flat_b = {n.name: n for n in aggregate_flat(b.all_roots() if b else [])}
     rows = []
@@ -356,7 +356,7 @@ def compare_snapshots(a: ProfileSnapshot | None, b: ProfileSnapshot | None) -> l
                 nb.call_count if nb else 0,
             )
         )
-    rows.sort(key=lambda r: abs(r.delta_ms), reverse=True)
+    rows.sort(key=lambda r: (-abs(r.delta_ms), r.name))
     return rows
 
 

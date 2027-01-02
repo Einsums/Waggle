@@ -136,7 +136,7 @@ When every run was recorded with a CPU source, the CPU section described next fo
 A figure that some runs lack is shown with how many have it, and never marked.
 If only some runs have CPU data, ``waggle diff`` says which do not and leaves the section out.
 
-When two sessions are compared and both were recorded with a CPU source (``sampling``, ``roofline`` or ``numa``), the text output adds a CPU section: each zone's time per call, share of the samples, FLOP rate and share of peak, bandwidth, byte efficiency, redundant FLOPs and gap to ideal, before and after.
+When two sessions are compared and both were recorded with a CPU source (``sampling``, ``roofline`` or ``numa``), the text output adds a CPU section: each zone's time per call, its blocked time per call (``blocked_ms``) where it waited, share of the samples, FLOP rate and share of peak, bandwidth, byte efficiency, redundant FLOPs and gap to ideal, before and after.
 Each change is set against the spread between the zone's own calls, three times the combined standard deviation of its per-call times in the two runs, as the GPU diff does, and one larger is marked ``*``.
 A zone called fewer than twice in either run has no spread, so those changes are never marked.
 A share of samples is set against the uncertainty of the sample counts instead, however many calls there were.

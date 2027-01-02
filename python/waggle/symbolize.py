@@ -50,6 +50,9 @@ def short_name(name: str) -> str:
     name = name.strip()
     while name.endswith("]") and " [clone " in name:
         name = name[: name.rindex(" [clone ")].rstrip()
+    # LLVM's demangler writes the same suffixes, and an OpenMP region's body, as "f(int) (.omp_outlined)".
+    while name.endswith(")") and " (." in name:
+        name = name[: name.rindex(" (.")].rstrip()
     for qualifier in (" const", " volatile", " &&", " &"):
         if name.endswith(qualifier):
             name = name[: -len(qualifier)].rstrip()

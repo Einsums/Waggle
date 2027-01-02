@@ -25,6 +25,7 @@ from waggle.cli import main
 from waggle.model import ProfileNode
 from waggle.session import session_from_dict
 from waggle.symbolize import Frame, Location, Result, module_problem, next_line, parse_atos_output, parse_gnu_output, short_name
+from waggle.waits import kind_of
 from waggle.widgets.panels import node_details
 
 
@@ -129,6 +130,104 @@ def test_a_region_zone_counts_its_workers_samples_apart_from_its_own(monkeypatch
     assert "Its workers" in shown and "f.cpp:12" in shown
 
 
+def _waiting() -> dict:
+    """SESSION from a run that looked for blocked threads too, at 1000 samples a second."""
+    session = json.loads(json.dumps(SESSION))
+    ext = session["extensions"]["cpu"]
+    ext["sampling"].update(rate_hz=1000, blocked_samples=8300)
+    waits = {"samples": 150, "waits": [["0x70", "0x60", "0x71", 100], ["0x72", "0x61", "0x73", 50]]}
+    ext["zones"][1]["blocked"] = waits
+    ext["zones"][2]["blocked"] = {"samples": 200, "waits": [["0x70", "0x60", "0x71", 200]]}
+    # A zone whose thread was never found running, and a region whose other threads waited.
+    ext["zones"] += [
+        {"thread": 1, "path": ["join"], "samples": 0, "addresses": {}, "blocked": {"samples": 40, "waits": [["0x74", None, None, 40]]}},
+        {"thread": 1, "path": ["omp parallel: f"], "samples": 0, "addresses": {},
+         "blocked": {"samples": 0, "waits": [], "workers": waits}},
+    ]  # fmt: skip
+    ext["no_zone"]["blocked"] = {"samples": 7910, "waits": [["0x72", None, None, 7910]]}
+    return session
+
+
+def _waiting_symbols(ext, addresses, wanted) -> Result:
+    def at(address, *frames):
+        return Location(address, "/bin/prog", address, frames)
+
+    return Result(locations={
+        0x60: at(0x60, Frame("registry", "/src/r.cpp", 88)),
+        # wait() is a header's, inlined into the program's own code, which the outermost function wraps.
+        0x61: at(0x61, Frame("wait", "/inc/cv.h", 5), Frame("body", "/src/pool.cpp", 31), Frame("run", "/src/pool.cpp", 20)),
+        0x70: at(0x70, Frame("__psynch_mutexwait", "", 0)), 0x71: at(0x71, Frame("std::mutex::lock", "", 0)),
+        0x72: at(0x72, Frame("__psynch_cvwait", "", 0)), 0x73: at(0x73, Frame("cv::wait", "", 0)),
+        0x74: at(0x74, Frame("__ulock_wait", "", 0)),
+    })  # fmt: skip
+
+
+def test_blocked_time_stands_beside_the_samples_and_changes_none_of_them(monkeypatch):
+    monkeypatch.setattr(cpu, "_symbols", _waiting_symbols)
+    data = cpu.summary(session_from_dict(_waiting(), "s0"))
+    plain = cpu.summary(session_from_dict(SESSION, "s0"))
+    zones = {z["name"]: z for z in data["zones"]}
+    for before in plain["zones"]:
+        after = {k: v for k, v in zones[before["name"]].items() if k != "blocked"}
+        assert after == before and "blocked" not in before
+    assert "blocked" not in plain["no_zone"]
+    contract = zones["contract"]["blocked"]
+    # 350 looks at 1000 a second, against 650 samples.
+    assert (contract["samples"], contract["ms"], contract["pct"]) == (350, 350.0, 35.0)
+    lock, condition = contract["waits"]
+    assert (lock["kind"], lock["line"], lock["function"], lock["waits_in"], lock["ms"]) == ("lock", 88, "registry", "std::mutex::lock", 300.0)
+    assert (condition["kind"], condition["line"], condition["pct"]) == ("condition variable", 5, 14.3)
+    assert "called_from" not in lock
+    assert condition["called_from"] == {"function": "body", "file": "/src/pool.cpp", "line": 31}
+    # Looked at and never found blocked is not the same as not looked at.
+    assert zones["solve"]["blocked"] == {"samples": 0, "ms": 0.0, "pct": 0.0}
+    assert zones["join"]["samples"] == 0 and zones["join"]["blocked"]["pct"] == 100.0
+    assert zones["omp parallel: f"]["blocked"]["workers"]["ms"] == 150.0
+    assert data["no_zone"]["blocked"] == {"samples": 7910, "ms": 7910.0}
+
+
+def test_the_text_ranks_the_zones_that_waited_and_sums_the_idle_threads_in_a_line(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cpu, "_symbols", _waiting_symbols)
+    path = tmp_path / "waits.json"
+    path.write_text(json.dumps(_waiting()))
+    assert main(["cpu", str(path)]) == 0
+    out = capsys.readouterr().out
+    table = out[out.index("Blocked:") :]
+    assert "blocked %" in out and table.index("contract") < table.index("omp parallel: f") < table.index("join")
+    assert next(r for r in table.splitlines() if r.endswith("  contract")).split() == ["350.0", "65.0%", "35.0%", "contract"]
+    assert "lock  /src/r.cpp:88  registry  in std::mutex::lock" in table
+    assert "condition variable  /src/pool.cpp:31  body  in cv::wait" in table
+    assert "150.0 ms in its workers' shares:" in table
+    assert "Threads in no zone were blocked for 7910.0 ms in all" in table and table.count("7910") == 1
+    assert main(["cpu", str(path), "--zone", "join", "--lines"]) == 0
+    assert "Blocked for 40.0 ms, 100.0% of its time" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="only ever found blocked"):
+        main(["cpu", str(path), "--zone", "join"])
+    # A run that did not look says nothing of it.
+    path.write_text(json.dumps(SESSION))
+    main(["cpu", str(path), "--no-symbols"])
+    assert "locked" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("function", "callee", "kind"),
+    [
+        ("__psynch_mutexwait", "std::__1::mutex::lock", "lock"),
+        ("__psynch_cvwait", "", "condition variable"),
+        ("__semwait_signal", "nanosleep", "sleep"),
+        ("read", "read", "i/o"),
+        ("__write_nocancel", "fwrite", "i/o"),
+        ("__select$DARWIN_EXTSN", "", "events"),
+        ("__ulock_wait", "std::__1::thread::join", "thread exit"),
+        ("__ulock_wait", "std::__1::__libcpp_atomic_wait", "atomic"),
+        ("__ulock_wait2", "os_unfair_lock_lock", "lock"),
+        ("something_new", "", "other"),
+    ],
+)
+def test_a_wait_is_named_by_the_function_it_is_in(function, callee, kind):
+    assert kind_of(function, callee) == kind
+
+
 @pytest.mark.parametrize(
     ("demangled", "short"),
     [
@@ -137,6 +236,8 @@ def test_a_region_zone_counts_its_workers_samples_apart_from_its_own(monkeypatch
         ("std::__new_allocator<unsigned long>::allocate(unsigned long, void const*)", "std::__new_allocator<unsigned long>::allocate"),
         ("Foo::operator()(int) const [clone .cold]", "Foo::operator()"),
         ("operator()", "operator()"),
+        ("(anonymous namespace)::region(int, int) (.omp_outlined)", "(anonymous namespace)::region"),
+        ("void ns::f<int>(int) (.omp_outlined) (.cold)", "ns::f<int>"),
         ("main", "main"),
     ],
 )
