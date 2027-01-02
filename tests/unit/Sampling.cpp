@@ -23,6 +23,13 @@
 #include "Process.hpp"
 #include "Profiler.hpp"
 #include "Sources.hpp"
+#include "Symbols.hpp"
+
+#if defined(__APPLE__)
+#    include <ctime>
+#    include <mutex>
+#    include <unistd.h>
+#endif
 
 using namespace waggle;
 
@@ -67,6 +74,18 @@ auto samples_in(std::string const &name) -> SampleCounts {
             for (auto const &[address, count] : node->samples.by_address) {
                 total.by_address[address] += count;
             }
+        }
+    }
+    return total;
+}
+
+/// The looks that found a thread blocked in zone @p name, on any thread.
+auto blocked_in(std::string const &name) -> SampleCounts {
+    auto         lock = Profiler::instance().consumer()->lock_shared();
+    SampleCounts total;
+    for (auto const &[id, ts] : Profiler::instance().consumer()->thread_data()) {
+        if (auto const *node = find_node(ts.root, name)) {
+            total.merge(node->blocked);
         }
     }
     return total;
@@ -219,6 +238,32 @@ TEST_CASE("Sampling - a sample read before its zone's events have told where it 
     CHECK(unzoned_at(0xc1) == 0);
 }
 
+TEST_CASE("Sampling - looks at a blocked thread are counted apart from samples", "[sampling]") {
+    ask_for_sampling();
+    auto      &prof   = Profiler::instance();
+    auto const thread = static_cast<uint32_t>(kernel_thread_id());
+    prof.push("blocked_zone", "test.cpp", 4, "test");
+    spin_for(std::chrono::microseconds(50));
+    prof.consumer()->add_samples({{.time_ns = monotonic_ns(), .ip = 0xe1, .tid = thread, .blocked = 40},
+                                  {.time_ns = monotonic_ns(), .ip = 0xe2, .tid = thread},
+                                  {.time_ns = monotonic_ns(), .ip = 0xe3, .tid = 0x7ffffff0, .blocked = 7}});
+    spin_for(std::chrono::microseconds(50));
+    prof.pop();
+    prof.flush();
+
+    auto const blocked = blocked_in("blocked_zone");
+    auto const running = samples_in("blocked_zone");
+    CHECK(blocked.by_address.count(0xe1) == 1);
+    CHECK((blocked.by_address.contains(0xe1) && blocked.by_address.at(0xe1) == 40));
+    CHECK(blocked.by_address.count(0xe2) == 0);
+    CHECK(running.by_address.count(0xe1) == 0);
+    CHECK(running.by_address.count(0xe2) == 1);
+    CHECK(unzoned_at(0xe3) == 0);
+    auto        lock    = prof.consumer()->lock_shared();
+    auto const &unzoned = prof.consumer()->unzoned_blocked();
+    CHECK((unzoned.by_address.contains(0xe3) && unzoned.by_address.at(0xe3) == 7));
+}
+
 TEST_CASE("Sampling - a sample on a thread that never records is in no zone", "[sampling]") {
     auto &prof = Profiler::instance();
     prof.consumer()->add_samples({{.time_ns = monotonic_ns(), .ip = 0xd1, .tid = 0x7ffffff0}});
@@ -320,6 +365,156 @@ TEST_CASE("Sampling - a thread that records no zones is sampled, in no zone", "[
     CHECK(after - before >= 300); // found within a second, it spins 1.5 s more at 997 Hz, if it gets the CPU
 }
 
+namespace {
+
+std::atomic<uint64_t> g_sink{0};
+
+} // namespace
+
+#if defined(__APPLE__)
+namespace {
+
+/// Milliseconds that @p counts stands for, each count being one period of the sampler.
+auto looks_ms(SampleCounts const &counts) -> double {
+    return static_cast<double>(counts.total) * 1000.0 / 997.0;
+}
+
+std::mutex g_lock;
+int        g_pipe[2]; // NOLINT(modernize-avoid-c-arrays)
+
+[[gnu::noinline]] void wait_for_lock() {
+    g_lock.lock();
+    g_sink += 1;
+}
+[[gnu::noinline]] void wait_asleep() {
+    timespec const length{.tv_sec = 0, .tv_nsec = 20'000'000};
+    nanosleep(&length, nullptr);
+    g_sink += 1;
+}
+[[gnu::noinline]] void wait_for_pipe() {
+    char byte = 0;
+    g_sink += static_cast<uint64_t>(::read(g_pipe[0], &byte, 1));
+}
+
+/// The share of @p counts whose line of this program, by the call chain, is in @p function.
+auto share_from(SampleCounts const &counts, std::string const &function) -> double {
+    uint64_t in = 0;
+    for (auto const &[call, count] : counts.by_caller) {
+        in += function_at(reinterpret_cast<void const *>(call.first)).ends_with(function) ? count : 0;
+    }
+    return counts.total == 0 ? 0.0 : static_cast<double>(in) / static_cast<double>(counts.total);
+}
+
+} // namespace
+
+TEST_CASE("Sampling - time blocked goes to the zone and the line that waits", "[source]") {
+    require_sampling();
+    auto &prof = Profiler::instance();
+    REQUIRE(pipe(g_pipe) == 0);
+    constexpr int    kRounds = 20;
+    std::atomic<int> held{0};
+    std::atomic<int> wanted{0};
+    // Holds the lock for 50 ms after it is wanted, and feeds the pipe once the sleep is over.
+    std::thread other([&] {
+        for (int i = 1; i <= kRounds; ++i) {
+            g_lock.lock();
+            held = i;
+            while (wanted < i) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            g_lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            char const byte = 0;
+            (void)!::write(g_pipe[1], &byte, 1);
+        }
+    });
+    double      lock_ms  = 0.0;
+    double      sleep_ms = 0.0;
+    double      pipe_ms  = 0.0;
+    auto const  timed    = [&](char const *zone, double &ms, void (*wait)()) {
+        prof.push(zone, "test.cpp", 50, "test");
+        auto const start = std::chrono::steady_clock::now();
+        wait();
+        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        prof.pop();
+    };
+    for (int i = 1; i <= kRounds; ++i) {
+        while (held < i) {
+        }
+        wanted = i;
+        timed("waits_lock", lock_ms, wait_for_lock);
+        g_lock.unlock();
+        timed("waits_sleep", sleep_ms, wait_asleep);
+        timed("waits_pipe", pipe_ms, wait_for_pipe);
+    }
+    other.join();
+    prof.flush();
+
+    auto const expect = [](char const *zone, double ms, char const *function) {
+        auto const blocked = blocked_in(zone);
+        auto const running = samples_in(zone);
+        INFO(zone << " waited " << ms << " ms; blocked " << looks_ms(blocked) << " ms, running samples " << running.total << ", from "
+                  << function << " " << share_from(blocked, function));
+        // Once woken, a thread counts as running while it waits for a core, which a loaded machine
+        // makes it do: the two together are the zone's time, and blocked all but a little of it.
+        CHECK(looks_ms(blocked) + looks_ms(running) > 0.9 * ms);
+        CHECK(looks_ms(blocked) < 1.1 * ms);
+        CHECK(running.total * 5 < blocked.total);
+        CHECK(share_from(blocked, function) > 0.95);
+    };
+    expect("waits_lock", lock_ms, "wait_for_lock");
+    expect("waits_sleep", sleep_ms, "wait_asleep");
+    expect("waits_pipe", pipe_ms, "wait_for_pipe");
+}
+
+TEST_CASE("Sampling - a wait that has just ended stays out of the next zone", "[source]") {
+    require_sampling();
+    auto &prof = Profiler::instance();
+    // Waits of no fixed length, each followed at once by a zone that only computes. The consumer
+    // passes every few milliseconds, so many waits end, and their zones close, just before a pass.
+    // Each loses up to half a millisecond at its end: the waking thread counts as running before it
+    // runs, and the sampler itself wakes late on an idle machine.
+    std::mt19937                       random(2027);
+    std::uniform_int_distribution<int> wait_us(5000, 15000);
+    double                             slept_ms = 0.0;
+    auto const                         end      = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < end) {
+        prof.push("short_wait", "test.cpp", 60, "test");
+        auto const start = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::microseconds(wait_us(random)));
+        slept_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        prof.pop();
+        prof.push("then_computes", "test.cpp", 61, "test");
+        spin_for(std::chrono::microseconds(3000));
+        prof.pop();
+    }
+    prof.flush();
+    auto const waits    = looks_ms(blocked_in("short_wait"));
+    auto const computes = looks_ms(blocked_in("then_computes"));
+    INFO("slept " << slept_ms << " ms; blocked in short_wait " << waits << " ms (running samples " << samples_in("short_wait").total
+                  << "), in then_computes " << computes << " ms");
+    CHECK(waits + looks_ms(samples_in("short_wait")) > 0.9 * slept_ms);
+    CHECK(waits > 0.8 * slept_ms);
+    CHECK(waits < 1.1 * slept_ms);
+    CHECK(computes < 0.02 * waits);
+}
+
+// Run with WAGGLE_SAMPLING_BLOCKED=false as well, in a process of its own: a setting holds for the
+// whole process.
+TEST_CASE("Sampling - blocked threads are passed over when sampling_blocked is off", "[.blocked_off]") {
+    require_sampling();
+    auto &prof = Profiler::instance();
+    prof.push("half_asleep", "test.cpp", 70, "test");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    spin_for(std::chrono::milliseconds(300));
+    prof.pop();
+    prof.flush();
+    CHECK_FALSE(prof.consumer()->sampling_state().blocked);
+    CHECK(blocked_in("half_asleep").total == 0);
+    CHECK(samples_in("half_asleep").total >= 100);
+}
+#endif
+
 // Run by tests/sampling_session.py with WAGGLE_SOURCES=sampling and WAGGLE_SAVE set: zones whose
 // shares it knows, for `waggle cpu` to read back from the saved session.
 TEST_CASE("Sampling - a program for the saved session", "[.program]") {
@@ -339,8 +534,6 @@ TEST_CASE("Sampling - a program for the saved session", "[.program]") {
 }
 
 namespace {
-
-std::atomic<uint64_t> g_sink{0};
 
 // The loops' counts, read at run time. With constants, the compiler folds them into the loops,
 // which then begin at the function's first instruction, inside the prologue the line table credits

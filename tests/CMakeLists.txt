@@ -144,6 +144,11 @@ add_test(NAME ${WAGGLE_TEST_PREFIX}Sampling COMMAND waggle_Sampling_test "~[sour
 set_tests_properties(${WAGGLE_TEST_PREFIX}Sampling PROPERTIES ENVIRONMENT "WAGGLE_REPORT=false" TIMEOUT 300)
 add_test(NAME ${WAGGLE_TEST_PREFIX}SamplingSource COMMAND waggle_Sampling_test "[source]")
 set_tests_properties(${WAGGLE_TEST_PREFIX}SamplingSource PROPERTIES ENVIRONMENT "WAGGLE_REPORT=false;WAGGLE_SOURCES=sampling" TIMEOUT 300 SKIP_RETURN_CODE 4)
+if(APPLE)
+  # The setting holds for the process, so this runs in one of its own.
+  add_test(NAME ${WAGGLE_TEST_PREFIX}SamplingBlockedOff COMMAND waggle_Sampling_test "[.blocked_off]")
+  set_tests_properties(${WAGGLE_TEST_PREFIX}SamplingBlockedOff PROPERTIES ENVIRONMENT "WAGGLE_REPORT=false;WAGGLE_SOURCES=sampling;WAGGLE_SAMPLING_BLOCKED=false" TIMEOUT 300 SKIP_RETURN_CODE 4)
+endif()
 
 # The OpenMP source against a runtime with OMPT: LLVM's libomp, which also serves GCC-compiled code
 # through its GOMP entry points. So the test compiles with the compiler's OpenMP flag but links
@@ -465,7 +470,7 @@ endforeach()
 # Tests whose numbers depend on having the CPU (samples in a time, FLOP rates against a peak) run
 # alone even under ctest -j: a machine that limits a user's CPU (a cluster login node caps it at
 # one) otherwise shares it among them, and they measure each other.
-foreach(_test IN ITEMS SamplingSource OmptSampled SamplingSession RooflineSource RooflineSession NumaSession)
+foreach(_test IN ITEMS SamplingSource SamplingBlockedOff OmptSampled SamplingSession RooflineSource RooflineSession NumaSession)
   if(TEST ${WAGGLE_TEST_PREFIX}${_test})
     set_property(TEST ${WAGGLE_TEST_PREFIX}${_test} PROPERTY RUN_SERIAL TRUE)
   endif()

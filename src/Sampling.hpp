@@ -33,6 +33,10 @@ struct Sample {
     /// then each caller's return address. Empty when call chains are off.
     uint32_t                        chain_size{0};
     std::array<uint64_t, kMaxChain> chain{};
+    /// 0 for a thread found running. For one found blocked, how many looks in a row found it so, each
+    /// standing for one sampling period; @ref time_ns is the last of them, and the address and the
+    /// chain say where it waits.
+    uint32_t blocked{0};
 };
 
 /// Where a sample in code without line information was called from: the innermost frame of its
@@ -123,7 +127,9 @@ WAGGLE_EXPORT auto module_map_json() -> std::string;
  * On macOS: a sampler thread at real-time priority, which at each period suspends every running
  * thread of the process in turn, reads its registers, walks its frame pointers within its stack and
  * resumes it, writing the sample to one ring that @ref drain reads. A sampled thread stops for a few
- * microseconds. Threads are listed with task_threads every 100 ms and at each @ref rescan.
+ * microseconds. Threads are listed with task_threads every 100 ms and at each @ref rescan. A thread
+ * found blocked is stopped and read once, and while it stays blocked the looks at it are only
+ * counted; what was counted since the last @ref drain makes one sample, with @ref Sample::blocked set.
  *
  * Not thread-safe: the consumer drives it under its tree lock.
  */
@@ -139,9 +145,10 @@ class WAGGLE_EXPORT Sampler {
 
     /// Sample every thread of the process at @p rate_hz, with each sample's user-space call chain
     /// when @p callchain: on Linux hardware cycles where the machine has a PMU and the software CPU
-    /// clock where it has none; on macOS each running thread by suspending it. False when no thread
-    /// could be sampled; @ref why_not then says why.
-    auto start(uint64_t rate_hz, bool callchain = true) -> bool;
+    /// clock where it has none; on macOS each running thread by suspending it and, when @p blocked,
+    /// each blocked one too (elsewhere @p blocked does nothing). False when no thread could be
+    /// sampled; @ref why_not then says why.
+    auto start(uint64_t rate_hz, bool callchain = true, bool blocked = true) -> bool;
 
     /// Read what the rings still hold into @p sink, then close every event.
     void stop(Sink const &sink);
@@ -162,6 +169,8 @@ class WAGGLE_EXPORT Sampler {
     [[nodiscard]] auto event() const -> std::string;
     [[nodiscard]] auto rate() const -> uint64_t { return _rate; }
     [[nodiscard]] auto callchain() const -> bool { return _callchain; }
+    /// Whether blocked threads are sampled.
+    [[nodiscard]] auto blocked() const -> bool { return _blocked; }
     /// Threads sampled now.
     [[nodiscard]] auto threads() const -> std::size_t;
     /// Threads whose event could not be opened, since start.
@@ -182,6 +191,7 @@ class WAGGLE_EXPORT Sampler {
     bool                                                _running{false};
     bool                                                _hardware{true};
     bool                                                _callchain{true};
+    bool                                                _blocked{false};
     uint64_t                                            _rate{0};
     std::unordered_map<uint32_t, std::unique_ptr<Ring>> _rings;
     std::unordered_set<uint32_t>                        _refused; ///< threads not to try again

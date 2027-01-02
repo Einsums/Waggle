@@ -85,6 +85,10 @@ Every setting by name (as ``waggle_config_set``, ``waggle.configure`` and ``wagg
       - ``WAGGLE_SAMPLING_CALLCHAIN``
       - ``true``
       - Record each sample's call chain, so time in code without line information is credited to the line that called it; ``false`` keeps only where each sample was.
+    * - ``sampling_blocked``
+      - ``WAGGLE_SAMPLING_BLOCKED``
+      - ``true``
+      - Count the time each thread is blocked too, apart from its samples, for the ``sampling`` source on macOS; ``false`` passes blocked threads over.
 
 Booleans accept ``1``, ``true``, ``on``, ``yes`` and ``0``, ``false``, ``off``, ``no``.
 

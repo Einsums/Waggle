@@ -49,11 +49,11 @@ struct SampleCounts {
     /// as sampling::Caller gives them.
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> by_caller;
 
-    void add(uint64_t ip, sampling::Caller const &caller = {}) {
-        ++total;
-        ++by_address[ip];
+    void add(uint64_t ip, sampling::Caller const &caller = {}, uint64_t count = 1) {
+        total += count;
+        by_address[ip] += count;
         if (caller.caller != 0) {
-            ++by_caller[{caller.caller, caller.callee}];
+            by_caller[{caller.caller, caller.callee}] += count;
         }
     }
     void clear() {
@@ -130,6 +130,12 @@ struct AggNode {
     /// of it, counted here too, so the zone that started the work sees where its workers' time
     /// went. Apart from @ref samples, which stay its own thread's.
     SampleCounts worker_samples;
+    /// The sampling source's looks that found this zone's thread blocked (waiting for a lock or for
+    /// I/O, asleep), each standing for one sampling period, by where it waited. Apart from
+    /// @ref samples, which are CPU time.
+    SampleCounts blocked;
+    /// The same of an OpenMP region's other threads, as @ref worker_samples is of their samples.
+    SampleCounts worker_blocked;
 
     // Per-call log2 histogram: 21 buckets from 1us to ~2s (bucket i = [2^i us, 2^(i+1) us))
     static constexpr int kHistogramBuckets = 21;
@@ -267,9 +273,10 @@ class WAGGLE_EXPORT Consumer {
     [[nodiscard]] auto energy_reads() const -> uint64_t { return _energy_reads.load(std::memory_order_relaxed); }
 
     /// Sample every thread of the process at @p rate_hz, crediting each sample to the zone open on
-    /// its thread when it was taken (the sampling source); off when @p on is false. Safe while the
-    /// consumer runs: its next pass opens or closes the events.
-    void set_sampling(bool on, uint64_t rate_hz, bool callchain = true);
+    /// its thread when it was taken (the sampling source); off when @p on is false. With @p blocked,
+    /// threads found blocked too, where the sampler can. Safe while the consumer runs: its next pass
+    /// opens or closes the events.
+    void set_sampling(bool on, uint64_t rate_hz, bool callchain = true, bool blocked = true);
 
     /// What the sampling source is doing, for its status. Safe from any thread.
     struct SamplingState {
@@ -281,6 +288,8 @@ class WAGGLE_EXPORT Consumer {
         uint64_t    threads{0};
         uint64_t    refused{0};
         uint64_t    samples{0};
+        bool        blocked{false};     ///< whether blocked threads are sampled
+        uint64_t    blocked_samples{0}; ///< apart from @ref samples
         uint64_t    lost{0};
         std::string why_not; ///< why sampling could not start, or why some thread could not be sampled
     };
@@ -294,6 +303,8 @@ class WAGGLE_EXPORT Consumer {
     /// Samples taken outside every zone: on a thread with none open, or one that never records.
     /// Caller must hold the shared lock.
     [[nodiscard]] auto unzoned_samples() const -> SampleCounts const & { return _unzoned; }
+    /// As @ref unzoned_samples, of threads found blocked: an idle pool's, mostly.
+    [[nodiscard]] auto unzoned_blocked() const -> SampleCounts const & { return _unzoned_blocked; }
 
     /// The session file's "cpu" extension: the machine, then what the sampling and numa sources
     /// found, each when it ran. Empty when neither ran, unless @p always (the roofline source
@@ -518,17 +529,20 @@ class WAGGLE_EXPORT Consumer {
         uint64_t         ticks;
         uint64_t         ip;
         sampling::Caller caller;
+        uint32_t         blocked; ///< as sampling::Sample::blocked
     };
     sampling::Sampler                                       _sampler;
     std::atomic<bool>                                       _sampling_on{false};
     std::atomic<uint64_t>                                   _sampling_rate{997};
     std::atomic<bool>                                       _sampling_callchain{true};
+    std::atomic<bool>                                       _sampling_blocked{true};
     sampling::CodeIndex                                     _code;                 ///< which code has line information
     std::atomic<bool>                                       _sampling_busy{false}; ///< running, or samples waiting
     std::atomic<uint64_t>                                   _sampling_settings{0}; ///< bumped as they change
     uint64_t                                                _sampling_tried{0};    ///< the settings last started with
     bool                                                    _sampling_ever{false};
     uint64_t                                                _samples_taken{0};
+    uint64_t                                                _blocked_taken{0};
     std::chrono::steady_clock::time_point                   _last_rescan{};
     size_t                                                  _rescanned_registrations{0};
     uint64_t                                                _consumer_tid{0};
@@ -536,6 +550,7 @@ class WAGGLE_EXPORT Consumer {
     std::unordered_map<uint64_t, uint32_t>                  _thread_of_kernel;          ///< kernel id -> thread id
     std::deque<WaitingSample>                              *_draining_samples{nullptr}; ///< the thread being drained's
     SampleCounts                                            _unzoned;
+    SampleCounts                                            _unzoned_blocked;
     /// For crediting a worker's samples to its region's zone: each work site's region site (0 for
     /// none) and whether each site is a region's, asked of the openmp source once per site; and the
     /// node and thread each region site last opened on, kept past its close, as the threads' events
@@ -544,11 +559,15 @@ class WAGGLE_EXPORT Consumer {
     std::unordered_map<uint32_t, bool>                                      _is_region_site;
     std::unordered_map<uint32_t, std::pair<ThreadState const *, AggNode *>> _launched;
     /// Workers' samples merged before their region was seen to open, by region site, for its node.
-    std::unordered_map<uint32_t, SampleCounts> _unlaunched;
-    /// Where a sample in the share zone @p frame on @p ts counts too: the worker samples of its
-    /// region's zone, opened on another thread, or of @ref _unlaunched until that is seen; null when
-    /// @p frame is no share of another thread's region.
-    auto launcher_samples(ThreadState const &ts, ThreadState::StackFrame const &frame) -> SampleCounts *;
+    struct Unlaunched {
+        SampleCounts samples;
+        SampleCounts blocked;
+    };
+    std::unordered_map<uint32_t, Unlaunched> _unlaunched;
+    /// Where a sample in the share zone @p frame on @p ts, of a @p blocked thread or a running one,
+    /// counts too: the worker samples of its region's zone, opened on another thread, or of
+    /// @ref _unlaunched until that is seen; null when @p frame is no share of another thread's region.
+    auto launcher_samples(ThreadState const &ts, ThreadState::StackFrame const &frame, bool blocked) -> SampleCounts *;
 
     /// The numa source, under _tree_mutex except the switches and the pass mutex. A block keeps
     /// its placement each time it changes, and the CPU time the process's threads spent on each
@@ -604,6 +623,8 @@ class WAGGLE_EXPORT Consumer {
     /// Credit samples waiting in @p waiting taken before @p ticks to @p ts's innermost open zone, or
     /// to no zone when @p ts is null or has none open.
     void credit_samples(std::deque<WaitingSample> &waiting, ThreadState *ts, uint64_t ticks);
+    /// Credit one sample to the zone open on @p ts now, and to its region's launcher if it is a share.
+    void credit_sample(WaitingSample const &sample, ThreadState *ts, bool launcher);
     /// Credit every sample taken before @p ticks: the last part of a pass.
     void credit_waiting_samples(uint64_t ticks);
 

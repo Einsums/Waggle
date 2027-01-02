@@ -431,7 +431,7 @@ Sampler::Sampler() = default;
 
 Sampler::~Sampler() = default;
 
-auto Sampler::start(uint64_t rate_hz, bool callchain) -> bool {
+auto Sampler::start(uint64_t rate_hz, bool callchain, bool /*blocked*/) -> bool {
     _rings.clear();
     _refused.clear();
     _refused_count = 0;
@@ -791,6 +791,7 @@ struct Target {
     uint32_t     tid{0};
     uint64_t     stack_low{0};
     uint64_t     stack_high{0};
+    struct Wait *wait{nullptr}; ///< its entry in Sampler::Thread::waits
 };
 
 auto mach_ticks_for(std::chrono::nanoseconds ns) -> uint64_t {
@@ -802,20 +803,58 @@ auto mach_ticks_for(std::chrono::nanoseconds ns) -> uint64_t {
     return static_cast<uint64_t>(ns.count()) * base.denom / base.numer;
 }
 
-/// Whether @p port's thread is on a CPU or waiting for one: a blocked thread is passed over, as
-/// Linux's CPU-time events pass it over.
-auto is_running(thread_act_t port) -> bool {
+/// What a thread is doing, without stopping it.
+struct Look {
+    bool     running{false}; ///< on a CPU or waiting for one
+    bool     blocked{false}; ///< waiting for something else; neither when it is stopped or has ended
+    uint64_t cpu_us{0};      ///< the CPU time it has used
+};
+
+auto look_at(thread_act_t port) -> Look {
     thread_basic_info_data_t info{};
     mach_msg_type_number_t   count = THREAD_BASIC_INFO_COUNT;
     if (thread_info(port, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) {
-        return false;
+        return {};
     }
-    return info.run_state == TH_STATE_RUNNING && (info.flags & TH_FLAGS_IDLE) == 0;
+    auto const us = [](time_value_t const &t) {
+        return static_cast<uint64_t>(t.seconds) * 1'000'000 + static_cast<uint64_t>(t.microseconds);
+    };
+    return {.running = info.run_state == TH_STATE_RUNNING && (info.flags & TH_FLAGS_IDLE) == 0,
+            .blocked = info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE,
+            .cpu_us  = us(info.user_time) + us(info.system_time)};
 }
+
+/// steady_clock's time now, which samples are stamped with.
+auto steady_ns() -> uint64_t {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+/// How long a blocked thread's stack is trusted. A thread can wake, do next to nothing and block
+/// somewhere else with its CPU time unchanged; reading the stack again this often bounds how much of
+/// a long wait is then credited to the wrong place.
+constexpr uint64_t kRereadNs = 100'000'000;
+
+/// Ended waits held for @ref Sampler::drain; past these they are lost, as samples past a full ring.
+constexpr std::size_t kMaxEnded = 8192;
+
+/// A thread that was blocked when last looked at.
+struct Wait {
+    Sample   sample{};   ///< where it waits; its blocked count is of looks not yet drained
+    uint64_t cpu_us{0};  ///< its CPU time then: a thread that has run has used more, nearly always
+    uint64_t read_ns{0}; ///< when its stack was read
+    bool     blocked{false};
+};
 
 /// Where the thread @p port is stopped, written to @p sample: the instruction address and, when
 /// @p callchain, the return addresses of the frames whose frame pointers lie within its stack. Runs
-/// while the thread is suspended, so it reads only that stack and allocates and locks nothing.
+/// while the thread is suspended, so it reads only that stack and the code it is stopped in, and
+/// allocates and locks nothing.
+///
+/// A thread stopped in a system call is in the library's stub for it, which has no frame, so the
+/// frames alone would leave out the stub's caller. Right after the system call instruction its
+/// return address is still where the call put it: in the link register, or on top of the stack on
+/// x86-64.
 auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
 #    if defined(__arm64__)
     arm_thread_state64_t   state{};
@@ -825,6 +864,9 @@ auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
     }
     uint64_t const pc = arm_thread_state64_get_pc(state) & kAddressMask;
     uint64_t       fp = arm_thread_state64_get_fp(state);
+    // At a page's first instruction the one before it may not be mapped.
+    bool const     in_call = (pc & 0xfff) != 0 && (pc & 3) == 0 && *reinterpret_cast<uint32_t const *>(pc - 4) == 0xd4001001; // svc #0x80
+    uint64_t const stub_caller = in_call ? arm_thread_state64_get_lr(state) & kAddressMask : 0;
 #    elif defined(__x86_64__)
     x86_thread_state64_t   state{};
     mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
@@ -833,15 +875,24 @@ auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
     }
     uint64_t const pc = state.__rip;
     uint64_t       fp = state.__rbp;
+    // At a page's first two bytes the instruction before may not be mapped.
+    auto const    *before      = reinterpret_cast<unsigned char const *>(pc);
+    bool const     in_call     = (pc & 0xfff) >= 2 && before[-2] == 0x0f && before[-1] == 0x05 && // syscall
+                                 state.__rsp >= target.stack_low && state.__rsp + 8 <= target.stack_high;
+    uint64_t const stub_caller = in_call ? *reinterpret_cast<uint64_t const *>(state.__rsp) : 0;
 #    else
 #        error "the macOS sampler knows arm64 and x86_64 registers"
 #    endif
     sample.ip         = pc;
     sample.chain_size = 0;
+    sample.blocked    = 0;
     if (!callchain) {
         return true;
     }
     sample.chain[sample.chain_size++] = pc;
+    if (stub_caller != 0) {
+        sample.chain[sample.chain_size++] = stub_caller;
+    }
     // Each frame holds the caller's frame pointer, then the return address; frames go up the stack.
     while (sample.chain_size < kMaxChain && fp >= target.stack_low && fp + 16 <= target.stack_high && (fp & 7) == 0) {
         auto const    *frame = reinterpret_cast<uint64_t const *>(fp);
@@ -864,11 +915,13 @@ auto read_thread(Target const &target, bool callchain, Sample &sample) -> bool {
 struct Sampler::Thread {
     uint64_t period_ticks{0}; ///< mach_absolute_time ticks between passes
     bool     callchain{true};
+    bool     sample_blocked{true};
 
     std::atomic<bool> stop{false};
     std::atomic<bool> list_now{false};
-    /// True from before a sample's time is read until the sample is in the ring: @ref drain waits it
-    /// out, so a sample taken before a pass began is never read after the pass.
+    /// True from before a sample's time is read until the sample is in the ring, or a look at a
+    /// blocked thread is counted: @ref drain waits it out, so what was seen before a pass began is
+    /// never read after the pass.
     std::atomic<bool>     busy{false};
     std::atomic<uint64_t> lost{0};
     std::atomic<uint64_t> threads{0};
@@ -882,6 +935,13 @@ struct Sampler::Thread {
     std::atomic<uint64_t>     head{0}; ///< written by the sampler
     std::atomic<uint64_t>     tail{0}; ///< written by drain
 
+    /// Waits under way, by thread, and ended ones, for @ref drain. Never locked while a thread is
+    /// suspended: that thread may hold it.
+    std::mutex                         waits_mutex;
+    std::unordered_map<uint32_t, Wait> waits;
+    std::vector<Sample>                ended;
+    std::vector<Sample>                draining; ///< drain's own, swapped with ended
+
     /// Whether the thread got real-time priority, once it has tried; told through started.
     std::mutex              started_mutex;
     std::condition_variable started_cv;
@@ -893,7 +953,76 @@ struct Sampler::Thread {
     void run();
     void list(std::vector<Target> &targets, thread_act_t self);
     auto real_time() const -> kern_return_t;
+    auto take_sample(Target const &target, Sample &sample) const -> bool;
+    void visit_running(Target const &target);
+    void visit_blocked(Target const &target, Look const &look);
+    /// Put what @p wait has counted with the ended ones. Under @ref waits_mutex.
+    void end_wait(Wait &wait);
 };
+
+auto Sampler::Thread::take_sample(Target const &target, Sample &sample) const -> bool {
+    if (thread_suspend(target.port) != KERN_SUCCESS) {
+        return false; // ended since the listing
+    }
+    // Nothing between suspend and resume may allocate, lock or log: the thread may hold the lock it
+    // would take.
+    sample.time_ns = steady_ns();
+    sample.tid     = target.tid;
+    bool const ok  = read_thread(target, callchain, sample);
+    thread_resume(target.port);
+    return ok;
+}
+
+void Sampler::Thread::end_wait(Wait &wait) {
+    if (wait.sample.blocked == 0) {
+        return;
+    }
+    if (ended.size() < kMaxEnded) {
+        ended.push_back(wait.sample);
+    } else {
+        lost.fetch_add(wait.sample.blocked, std::memory_order_relaxed);
+    }
+    wait.sample.blocked = 0;
+}
+
+void Sampler::Thread::visit_running(Target const &target) {
+    if (target.wait != nullptr && target.wait->blocked) {
+        std::scoped_lock const lock(waits_mutex);
+        end_wait(*target.wait);
+        target.wait->blocked = false;
+    }
+    uint64_t const at = head.load(std::memory_order_relaxed);
+    if (at - tail.load(std::memory_order_acquire) >= kSlots) {
+        lost.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (take_sample(target, slots[at % kSlots])) {
+        head.store(at + 1, std::memory_order_release);
+    }
+}
+
+void Sampler::Thread::visit_blocked(Target const &target, Look const &look) {
+    Wait          &wait = *target.wait;
+    uint64_t const now  = steady_ns();
+    if (wait.blocked && wait.cpu_us == look.cpu_us && now - wait.read_ns < kRereadNs) {
+        std::scoped_lock const lock(waits_mutex);
+        ++wait.sample.blocked;
+        wait.sample.time_ns = now;
+        return;
+    }
+    Sample     sample; // NOLINT(cppcoreguidelines-pro-type-member-init): take_sample fills it
+    bool const ok = take_sample(target, sample);
+
+    std::scoped_lock const lock(waits_mutex);
+    end_wait(wait);
+    wait.blocked = ok;
+    if (ok) {
+        sample.blocked = 1;
+        wait.sample    = sample;
+        wait.cpu_us    = look.cpu_us;
+        wait.read_ns   = sample.time_ns;
+    }
+}
 
 auto Sampler::Thread::real_time() const -> kern_return_t {
     // Real time, or the scheduler preempts the sampler while it holds a thread suspended, and that
@@ -938,6 +1067,25 @@ void Sampler::Thread::list(std::vector<Target> &targets, thread_act_t self) {
         }
         targets.push_back(target);
     }
+    if (sample_blocked) {
+        std::scoped_lock const waits_lock(waits_mutex);
+        for (auto &target : targets) {
+            target.wait = &waits[target.tid]; // the map's elements stay where they are as it grows
+        }
+        if (waits.size() > targets.size()) { // threads that have ended
+            std::unordered_set<uint32_t> listed;
+            for (auto const &target : targets) {
+                listed.insert(target.tid);
+            }
+            std::erase_if(waits, [&](auto &entry) {
+                if (listed.contains(entry.first)) {
+                    return false;
+                }
+                end_wait(entry.second);
+                return true;
+            });
+        }
+    }
     vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(ports), count * sizeof(thread_act_t));
     threads.store(targets.size(), std::memory_order_relaxed);
 }
@@ -969,29 +1117,12 @@ void Sampler::Thread::run() {
             listed = now;
         }
         for (auto const &target : targets) {
-            if (!is_running(target.port)) {
-                continue;
-            }
-            uint64_t const at = head.load(std::memory_order_relaxed);
-            if (at - tail.load(std::memory_order_acquire) >= kSlots) {
-                lost.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
             busy.store(true, std::memory_order_seq_cst);
-            if (thread_suspend(target.port) != KERN_SUCCESS) {
-                busy.store(false, std::memory_order_release);
-                continue; // ended since the listing
-            }
-            // Nothing between suspend and resume may allocate, lock or log: the thread may hold
-            // the lock it would take.
-            Sample &sample = slots[at % kSlots];
-            sample.time_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-            sample.tid    = target.tid;
-            bool const ok = read_thread(target, callchain, sample);
-            thread_resume(target.port);
-            if (ok) {
-                head.store(at + 1, std::memory_order_release);
+            Look const look = look_at(target.port);
+            if (look.running) {
+                visit_running(target);
+            } else if (look.blocked && target.wait != nullptr) {
+                visit_blocked(target, look);
             }
             busy.store(false, std::memory_order_release);
         }
@@ -1017,11 +1148,12 @@ Sampler::~Sampler() {
     }
 }
 
-auto Sampler::start(uint64_t rate_hz, bool callchain) -> bool {
+auto Sampler::start(uint64_t rate_hz, bool callchain, bool blocked) -> bool {
     _thread.reset();
     _why_not.clear();
     _rate      = rate_hz;
     _callchain = callchain;
+    _blocked   = blocked;
     _running   = false;
     if (rate_hz == 0) {
         _why_not = "sampling_rate must be at least 1";
@@ -1031,12 +1163,13 @@ auto Sampler::start(uint64_t rate_hz, bool callchain) -> bool {
         _why_not = fmt::format("sampling_rate {} is above 10000, the most the macOS sampler takes", rate_hz);
         return false;
     }
-    auto thread          = std::make_unique<Thread>();
-    thread->period_ticks = mach_ticks_for(std::chrono::nanoseconds(1'000'000'000 / rate_hz));
-    thread->callchain    = callchain;
-    thread->excluded     = _excluded;
-    Thread *raw          = thread.get();
-    thread->thread       = std::thread([raw] { raw->run(); });
+    auto thread            = std::make_unique<Thread>();
+    thread->period_ticks   = mach_ticks_for(std::chrono::nanoseconds(1'000'000'000 / rate_hz));
+    thread->callchain      = callchain;
+    thread->sample_blocked = blocked;
+    thread->excluded       = _excluded;
+    Thread *raw            = thread.get();
+    thread->thread         = std::thread([raw] { raw->run(); });
     {
         std::unique_lock lock(raw->started_mutex);
         raw->started_cv.wait(lock, [raw] { return raw->started; });
@@ -1095,6 +1228,23 @@ void Sampler::drain(Sink const &sink) {
         sink(thread.slots[tail % kSlots]);
     }
     thread.tail.store(tail, std::memory_order_release);
+    {
+        // Waits under way too, for what they have counted so far: a wait that ends after this pass has
+        // read its thread's events would otherwise be credited to the zone open after it. Samples are
+        // handed over outside the lock, which the sampler takes at every blocked thread.
+        std::scoped_lock const lock(thread.waits_mutex);
+        std::swap(thread.ended, thread.draining);
+        for (auto &[tid, wait] : thread.waits) {
+            if (wait.sample.blocked != 0) {
+                thread.draining.push_back(wait.sample);
+                wait.sample.blocked = 0;
+            }
+        }
+    }
+    for (Sample const &sample : thread.draining) {
+        sink(sample);
+    }
+    thread.draining.clear();
     std::scoped_lock const lock(thread.excluded_mutex);
     if (!thread.why_not.empty()) {
         _why_not = thread.why_not;
@@ -1141,7 +1291,7 @@ Sampler::Sampler() = default;
 
 Sampler::~Sampler() = default;
 
-auto Sampler::start(uint64_t rate_hz, bool callchain) -> bool {
+auto Sampler::start(uint64_t rate_hz, bool callchain, bool /*blocked*/) -> bool {
     _rate      = rate_hz;
     _callchain = callchain;
     _why_not   = "sampling is built for Linux and macOS only";

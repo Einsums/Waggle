@@ -184,7 +184,9 @@ On Linux the samples come from ``perf_event_open``: hardware cycles at ``samplin
 Each thread's samples go into a 64 KB ring of its own, which the consumer reads as it drains; a sample is stamped with ``CLOCK_MONOTONIC``, the clock zones are on, so it lands in the right zone without the recording thread doing anything.
 
 On macOS, which has no such interface, a sampler thread inside the process does what Apple's ``sample`` tool does: at ``sampling_rate`` it takes each thread that is running, suspends it, reads its registers, walks its frame pointers within its stack, and resumes it.
-A thread blocked on a lock or waiting for work is passed over, so, as on Linux, samples follow CPU time.
+A thread blocked on a lock, on I/O or asleep is no sample, so, as on Linux, samples follow CPU time.
+It is counted apart, by its zone and where it waits: it is stopped and read when it is first found blocked and every 100 ms after, and otherwise only looked at, which does not stop it.
+The source's status gives the count; ``sampling_blocked=false`` passes blocked threads over.
 The sampler runs at real-time priority: at any other, the scheduler can preempt it while it holds a thread suspended, which then stalls for milliseconds.
 Each sample stops its thread for a few microseconds: on an Apple M4, 3 to 9 µs on average and under 15 µs for 99 in 100, which slowed busy threads by a few percent when they filled every core and by under 1% otherwise.
 Its samples go into one ring the consumer reads as it drains.

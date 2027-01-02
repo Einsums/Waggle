@@ -215,10 +215,12 @@ void Consumer::credit_energy(uint32_t thread_id, ThreadState &ts, uint64_t ticks
     }
 }
 
-void Consumer::set_sampling(bool on, uint64_t rate_hz, bool callchain) {
-    bool const was        = _sampling_on.exchange(on, std::memory_order_relaxed);
-    bool const was_chains = _sampling_callchain.exchange(callchain, std::memory_order_relaxed);
-    if (_sampling_rate.exchange(rate_hz, std::memory_order_relaxed) != rate_hz || was != on || was_chains != callchain) {
+void Consumer::set_sampling(bool on, uint64_t rate_hz, bool callchain, bool blocked) {
+    bool const was         = _sampling_on.exchange(on, std::memory_order_relaxed);
+    bool const was_chains  = _sampling_callchain.exchange(callchain, std::memory_order_relaxed);
+    bool const was_blocked = _sampling_blocked.exchange(blocked, std::memory_order_relaxed);
+    if (_sampling_rate.exchange(rate_hz, std::memory_order_relaxed) != rate_hz || was != on || was_chains != callchain ||
+        was_blocked != blocked) {
         _sampling_settings.fetch_add(1, std::memory_order_relaxed);
     }
     if (on) {
@@ -243,14 +245,20 @@ void Consumer::queue_sample(sampling::Sample const &sample) {
     // In time order, which crediting relies on: one thread's ring is in order already, so this is
     // an append unless a test's samples are mixed in.
     auto               &waiting = _waiting_samples[sample.tid];
-    WaitingSample const next{
-        .ticks = sampling::monotonic_to_ticks(sample.time_ns, _sample_anchor), .ip = sample.ip, .caller = _code.caller_of(sample)};
-    auto at = waiting.end();
+    WaitingSample const next{.ticks   = sampling::monotonic_to_ticks(sample.time_ns, _sample_anchor),
+                             .ip      = sample.ip,
+                             .caller  = _code.caller_of(sample),
+                             .blocked = sample.blocked};
+    auto                at = waiting.end();
     while (at != waiting.begin() && std::prev(at)->ticks > next.ticks) {
         --at;
     }
     waiting.insert(at, next);
-    ++_samples_taken;
+    if (sample.blocked != 0) {
+        _blocked_taken += sample.blocked;
+    } else {
+        ++_samples_taken;
+    }
 }
 
 void Consumer::run_sampler(size_t registrations) {
@@ -269,7 +277,8 @@ void Consumer::run_sampler(size_t registrations) {
             _sampler.stop(sink);
         }
         _sampling_tried = settings;
-        if (_sampler.start(_sampling_rate.load(std::memory_order_relaxed), _sampling_callchain.load(std::memory_order_relaxed))) {
+        if (_sampler.start(_sampling_rate.load(std::memory_order_relaxed), _sampling_callchain.load(std::memory_order_relaxed),
+                           _sampling_blocked.load(std::memory_order_relaxed))) {
             _sampling_ever           = true;
             _last_rescan             = now;
             _rescanned_registrations = registrations;
@@ -298,19 +307,21 @@ void Consumer::run_sampler(size_t registrations) {
     }
 
     std::scoped_lock const lock(_sampling_state_mutex);
-    _sampling_state = {.wanted    = want,
-                       .running   = _sampler.running(),
-                       .event     = _sampler.event(),
-                       .rate_hz   = _sampler.rate(),
-                       .callchain = _sampler.callchain(),
-                       .threads   = _sampler.threads(),
-                       .refused   = _sampler.refused(),
-                       .samples   = _samples_taken,
-                       .lost      = _sampler.lost(),
-                       .why_not   = _sampler.why_not()};
+    _sampling_state = {.wanted          = want,
+                       .running         = _sampler.running(),
+                       .event           = _sampler.event(),
+                       .rate_hz         = _sampler.rate(),
+                       .callchain       = _sampler.callchain(),
+                       .threads         = _sampler.threads(),
+                       .refused         = _sampler.refused(),
+                       .samples         = _samples_taken,
+                       .blocked         = _sampler.blocked(),
+                       .blocked_samples = _blocked_taken,
+                       .lost            = _sampler.lost(),
+                       .why_not         = _sampler.why_not()};
 }
 
-auto Consumer::launcher_samples(ThreadState const &ts, ThreadState::StackFrame const &frame) -> SampleCounts * {
+auto Consumer::launcher_samples(ThreadState const &ts, ThreadState::StackFrame const &frame, bool blocked) -> SampleCounts * {
     auto [known, added] = _region_site_of.try_emplace(frame.site_id, 0);
     if (added) {
         known->second = ompt::region_site_of(frame.site_id);
@@ -322,21 +333,36 @@ auto Consumer::launcher_samples(ThreadState const &ts, ThreadState::StackFrame c
     if (launcher == _launched.end()) {
         // Threads' events are merged one thread at a time: the launcher's may come later in the pass.
         // Its own share is never here, as its stream opens the region before the share.
-        return &_unlaunched[known->second];
+        Unlaunched &early = _unlaunched[known->second];
+        return blocked ? &early.blocked : &early.samples;
     }
     // The thread that started the region shares in it too: its share's samples are its own already.
-    return launcher->second.first == &ts ? nullptr : &launcher->second.second->worker_samples;
+    if (launcher->second.first == &ts) {
+        return nullptr;
+    }
+    AggNode &region = *launcher->second.second;
+    return blocked ? &region.worker_blocked : &region.worker_samples;
+}
+
+void Consumer::credit_sample(WaitingSample const &sample, ThreadState *ts, bool launcher) {
+    bool const     blocked = sample.blocked != 0;
+    uint64_t const count   = blocked ? sample.blocked : 1;
+    AggNode       *node    = ts == nullptr || ts->stack.empty() ? nullptr : ts->stack.back().node;
+    if (node == nullptr) {
+        (blocked ? _unzoned_blocked : _unzoned).add(sample.ip, sample.caller, count);
+        return;
+    }
+    (blocked ? node->blocked : node->samples).add(sample.ip, sample.caller, count);
+    if (launcher) {
+        if (SampleCounts *counts = launcher_samples(*ts, ts->stack.back(), blocked)) {
+            counts->add(sample.ip, sample.caller, count);
+        }
+    }
 }
 
 void Consumer::credit_samples(std::deque<WaitingSample> &waiting, ThreadState *ts, uint64_t ticks) {
     while (!waiting.empty() && waiting.front().ticks < ticks) {
-        AggNode *node = ts == nullptr || ts->stack.empty() ? nullptr : ts->stack.back().node;
-        (node != nullptr ? node->samples : _unzoned).add(waiting.front().ip, waiting.front().caller);
-        if (node != nullptr) {
-            if (SampleCounts *launcher = launcher_samples(*ts, ts->stack.back())) {
-                launcher->add(waiting.front().ip, waiting.front().caller);
-            }
-        }
+        credit_sample(waiting.front(), ts, true);
         waiting.pop_front();
     }
 }
@@ -353,8 +379,7 @@ void Consumer::credit_waiting_samples(uint64_t ticks) {
         // Only a zone opened before sampling was switched on, whose Push is not written until it
         // closes, keeps samples waiting past the pass: past a bound, they go where they best can.
         while (it->second.size() > kMaxWaitingSamples) {
-            AggNode *node = ts == nullptr || ts->stack.empty() ? nullptr : ts->stack.back().node;
-            (node != nullptr ? node->samples : _unzoned).add(it->second.front().ip, it->second.front().caller);
+            credit_sample(it->second.front(), ts, false);
             it->second.pop_front();
         }
         it = it->second.empty() ? _waiting_samples.erase(it) : std::next(it);
@@ -739,6 +764,8 @@ void clear_statistics(AggNode &node) {
     node.e_core_energy_nj = 0;
     node.samples.clear();
     node.worker_samples.clear();
+    node.blocked.clear();
+    node.worker_blocked.clear();
     node.call_count           = 0;
     node.total_exclusive      = ns{0};
     node.total_exclusive_mean = 0.0;
@@ -808,6 +835,7 @@ void Consumer::reset() {
     // So are samples; the sampler keeps sampling.
     _waiting_samples.clear();
     _unzoned.clear();
+    _unzoned_blocked.clear();
     // The curve starts again; what is still allocated stays allocated.
     _memory.clear();
     _memory_next = 0;
@@ -1084,7 +1112,8 @@ void Consumer::process_push(ThreadState &ts, Event const &evt, uint32_t thread_i
         if (region->second) {
             _launched[evt.site_id] = {&ts, frame.node};
             if (auto const early = _unlaunched.find(evt.site_id); early != _unlaunched.end()) {
-                frame.node->worker_samples.merge(early->second);
+                frame.node->worker_samples.merge(early->second.samples);
+                frame.node->worker_blocked.merge(early->second.blocked);
                 _unlaunched.erase(early);
             }
         }

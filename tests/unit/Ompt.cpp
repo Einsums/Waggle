@@ -75,8 +75,8 @@ std::atomic<long> g_sink{0};
     g_sink += total;
 }
 
-/// A region whose every thread spins for @p ms, so each is sampled.
-[[gnu::noinline]] void ompt_test_spinning_region(int ms) {
+/// A region whose every thread spins for @p ms, so each is sampled, then sleeps for @p asleep_ms.
+[[gnu::noinline]] void ompt_test_spinning_region(int ms, int asleep_ms) {
 #pragma omp parallel   num_threads(kThreads)
     {
         auto const end  = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
@@ -85,6 +85,7 @@ std::atomic<long> g_sink{0};
             ++spun;
         }
         g_sink += spun;
+        std::this_thread::sleep_for(std::chrono::milliseconds(asleep_ms));
     }
 }
 
@@ -267,7 +268,7 @@ TEST_CASE("A region's zone counts its workers' samples apart from its own", "[om
     {
         waggle::ScopedZone const outer("ompt: sampled");
         for (int i = 0; i < 10; ++i) {
-            ompt_test_spinning_region(50);
+            ompt_test_spinning_region(50, 20);
         }
     }
     prof.flush();
@@ -276,6 +277,8 @@ TEST_CASE("A region's zone counts its workers' samples apart from its own", "[om
     uint64_t   own     = 0; // in the region's zone and the launching thread's share of it
     uint64_t   workers = 0; // in the other threads' shares
     uint64_t   counted = 0; // credited to the region's zone from them
+    uint64_t   asleep  = 0; // as workers, of the looks that found a thread blocked
+    uint64_t   blocked = 0; // as counted, of those
     for (auto const &[id, ts] : prof.consumer()->thread_data()) {
         if (auto const *outer = find_node(ts.root, "ompt: sampled")) {
             auto const *region = find_node(*outer, "omp parallel: ");
@@ -284,9 +287,12 @@ TEST_CASE("A region's zone counts its workers' samples apart from its own", "[om
             REQUIRE(share != nullptr);
             own     = region->samples.total + share->samples.total;
             counted = region->worker_samples.total;
+            blocked = region->worker_blocked.total;
+            CHECK(share->worker_blocked.total == 0);
             CHECK(share->worker_samples.total == 0);
         } else if (auto const *share = find_node(ts.root, "omp work: ")) {
             workers += share->samples.total;
+            asleep += share->blocked.total;
         }
     }
     INFO("own: " << own << ", workers': " << workers << ", counted on the region: " << counted);
@@ -294,4 +300,10 @@ TEST_CASE("A region's zone counts its workers' samples apart from its own", "[om
     // loaded one runs them less, and the check is only that the workers' are counted, once.
     REQUIRE(workers > 0);
     CHECK(counted == workers);
+    INFO("workers asleep: " << asleep << ", counted on the region: " << blocked);
+    CHECK(blocked == asleep);
+#if defined(__APPLE__)
+    // Ten sleeps of 20 ms on each of the other threads, at 997 Hz.
+    CHECK(static_cast<double>(asleep) > 0.9 * 200 * (kThreads - 1));
+#endif
 }

@@ -259,7 +259,8 @@ void Profiler::apply(Settings const &s) {
         for (auto const &channel : _channels) {
             channel->push_now.store(sampling || numa, std::memory_order_relaxed);
         }
-        _consumer->set_sampling(sampling, static_cast<uint64_t>(std::max<std::int64_t>(s.sampling_rate, 0)), s.sampling_callchain);
+        _consumer->set_sampling(sampling, static_cast<uint64_t>(std::max<std::int64_t>(s.sampling_rate, 0)), s.sampling_callchain,
+                                s.sampling_blocked);
         _consumer->set_numa(numa, s.numa_min_bytes);
     }
     _consumer->set_max_distinct_children(s.max_distinct_children);

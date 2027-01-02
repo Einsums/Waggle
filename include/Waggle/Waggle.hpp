@@ -115,6 +115,7 @@ auto apply_settings(SettingsUpdate const &update, Set set) -> int {
     one("trace", update.trace);
     one("sampling_rate", update.sampling_rate);
     one("sampling_callchain", update.sampling_callchain);
+    one("sampling_blocked", update.sampling_blocked);
     one("roofline_precision", update.roofline_precision);
     one("numa_min_bytes", update.numa_min_bytes);
     std::vector<char const *> values;
@@ -254,6 +255,7 @@ inline Settings settings() {
     text("trace", s.trace);
     number("sampling_rate", s.sampling_rate);
     flag("sampling_callchain", s.sampling_callchain);
+    flag("sampling_blocked", s.sampling_blocked);
     text("roofline_precision", s.roofline_precision);
     number("numa_min_bytes", s.numa_min_bytes);
     return s;
