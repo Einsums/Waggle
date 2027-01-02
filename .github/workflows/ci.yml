@@ -24,6 +24,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         # waggle._core under each binding library apiary can target (APIARY_BACKEND).
         backend: [pybind11, nanobind]
+        include:
+          - os: ubuntu-24.04-arm
+            backend: nanobind
     defaults:
       run:
         shell: bash -el {0}
